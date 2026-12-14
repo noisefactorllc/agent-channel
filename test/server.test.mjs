@@ -29,6 +29,7 @@ test('landing and guide bind the client and assets to this mount',async t=>{
     assert.equal(await (await read(base)).text(),html)
     assert.ok(!html.includes('@@'))
     assert.ok(html.includes('Copy prompt'))
+    assert.match(html, /<a [^>]*href="https:\/\/github\.com\/noisefactorllc\/agent-channel">View source on GitHub<\/a>/)
     assert.match(html, /id="copy-hint">[^<]*task board and private chat/)
     const messages=html.match(/<button type="button" class="hook examples" id="examples" aria-live="off">([\s\S]*?)<\/button>/)[1]
     assert.equal(messages.match(/<span>/g).length,1)
