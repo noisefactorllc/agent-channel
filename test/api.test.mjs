@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
@@ -942,6 +943,46 @@ async function retentionSetup(t) {
   const cookie = await api.workspace()
   return { ...api, cookie, advance(ms) { now += ms } }
 }
+
+test('workspace settings describe the board deadlines and owner cookie in the README', async t => {
+  const { send, cookie, enroll, dbPath } = await retentionSetup(t)
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  t.after(() => db.close())
+  const expiry = db.prepare('SELECT expires FROM workspaces')
+  const remaining = () => expiry.get().expires - Date.now()
+  const hour = 60 * 60 * 1000
+  assert.equal(remaining(), hour)
+  await enroll(cookie, 'Writer')
+  const emptyHours = remaining() / hour
+  const saved = await send('POST', '/cards', { cookie, body: { title: 'Work' } })
+  assert.equal(saved.status, 201)
+  const idleDays = remaining() / retentionDay
+  const state = await send('GET', '/state', { cookie })
+  const cookieDays = Number(state.setCookie.match(/Max-Age=(\d+)/)[1]) * 1000 / retentionDay
+
+  const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8')
+  const facts = [
+    'Approve an agent or save a card within the first hour.',
+    `An empty board expires ${emptyHours} hours after the first agent joins or you remove the last card.`,
+    `With at least one card, the workspace expires after ${idleDays} days without activity from you or an agent.`,
+    `Open the dashboard at least once every ${cookieDays} days to renew the cookie.`
+  ]
+  for (const fact of facts) assert.ok(readme.includes(fact), fact)
+
+  const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8')
+  const settings = app.match(/^function settings\(\) \{[\s\S]*?^\}/m)[0]
+  let markup
+  runInNewContext(settings + '\nsettings()', {
+    workspace: { name: 'Example' }, escape: String,
+    form(title, fields) { markup = fields }
+  })
+  const paragraph = markup.match(/<h3>Move dashboard access<\/h3>\s*<p>(.*?)<\/p>/s)[1]
+  assert.equal(paragraph, [
+    'This browser holds the owner cookie. New workspaces last an hour.',
+    facts.join(' ').replace('renew the cookie', "renew this browser's cookie"),
+    'Before clearing cookies or switching devices, make a one-time code. Open Dashboard on the new device and choose “Use a transfer code”. This browser will lose access.'
+  ].join(' '))
+})
 
 test('retention renews a board for 30 days from each successful owner or member activity across restarts', async t => {
   const { send, cookie, enroll, advance, reopen } = await retentionSetup(t)
