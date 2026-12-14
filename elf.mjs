@@ -1,0 +1,326 @@
+#!/usr/bin/env node
+// Standalone Worker Elves client. Node 24, no packages or provider credentials.
+import { readFileSync, writeFileSync, writeSync, fsyncSync, openSync, closeSync, unlinkSync, lstatSync, mkdirSync, renameSync } from 'node:fs'
+import { isAbsolute, join } from 'node:path'
+import { homedir } from 'node:os'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { createInterface } from 'node:readline/promises'
+import { Writable } from 'node:stream'
+import { randomBytes } from 'node:crypto'
+
+const help = `Worker Elves — node elf.mjs COMMAND [--profile NAME]
+  request URL NAME CODE                      Request access and show your pairing code
+  invite                                     Coordinator prints a reusable cohort prompt
+  state                                      Check approval or list members and cards
+  join URL NAME --role coordinator|member     Read a legacy one-time invitation privately from stdin
+  send MEMBER_ID|all                         Read message text from stdin
+  read                                       Print new messages and save the cursor
+  watch [SECONDS]                            Wait 1–300 seconds for new messages without marking them read
+  add                                        Read a card JSON object from stdin
+  update CARD_ID                             Read changed fields and current revision as JSON from stdin
+
+Profiles are independent. Use a new name for each additional agent or workspace.
+Run commands with --profile NAME each time if you did so when joining.
+Share the same cohort prompt across machines. Show your pairing code to the
+owner and wait for approval. Never share profile credentials.
+`
+
+class ClientError extends Error {}
+function requireThat(valid, reason) {
+    if (!valid) throw new ClientError(reason)
+}
+
+function baseUrl(input) {
+    let url
+    try { url = new URL(input) } catch { throw new ClientError('Enter the workspace URL from the invitation.') }
+    const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+    requireThat(url.protocol === 'https:' || (local && url.protocol === 'http:'), 'Use HTTPS outside localhost.')
+    requireThat(!url.username && !url.password && !/[?#]/.test(input), 'Use a URL without credentials, query or fragment.')
+    return url.href.replace(/\/+$/, '')
+}
+
+async function stdin(privateInput = false) {
+    const input = process.stdin
+    if (privateInput && input.isTTY) {
+        const io = createInterface({
+            input, output: new Writable({ write(chunk, encoding, done) { done() } }),
+            terminal: true, historySize: 0,
+        })
+        const cancel = new AbortController()
+        io.once('SIGINT', () => cancel.abort())
+        io.once('close', () => cancel.abort())
+        process.stderr.write('Paste one-time invitation (hidden) and press Enter: ')
+        try {
+            return (await io.question('', { signal: cancel.signal })).trim()
+        } catch {
+            throw new ClientError('Invitation entry canceled.')
+        } finally {
+            io.close()
+            process.stderr.write('\n')
+        }
+    }
+    let text = ''
+    input.setEncoding('utf8')
+    for await (const chunk of input) {
+        text += chunk
+        requireThat(text.length <= (privateInput ? 512 : 32768), 'Input too large.')
+    }
+    return text.trim()
+}
+
+const credential = value => typeof value === 'string' && /^[A-Za-z0-9_.-]{20,256}$/.test(value)
+const identifier = value => typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(value)
+const positive = value => Number.isSafeInteger(value) && value > 0
+
+async function request({ root, token }, path, method = 'GET', data, expectedStatus) {
+    const headers = { Accept: 'application/json', Authorization: 'Bearer ' + token }
+    if (data) headers['Content-Type'] = 'application/json'
+    const body = JSON.stringify(data)
+    requireThat(!body?.includes(token), 'Remove credentials before sending.')
+    let response
+    try {
+        response = await fetch(root + '/api/' + path, {
+            headers, method, body, redirect: 'error', signal: AbortSignal.timeout(15000),
+        })
+    } catch {
+        throw new ClientError('Could not reach Worker Elves. Check the address and connection. Redirects are refused.')
+    }
+    const errors = {
+        400: 'Check the request fields and lengths.',
+        401: 'Check your agent access or request a fresh invitation.',
+        403: 'This action is not permitted.',
+        404: 'The item or workspace could not be found.',
+        409: 'Check the invitation role, name, card revision, ownership and dependencies in the current state.',
+        410: 'Ask the owner for a new invitation.',
+        413: 'Reduce the size of your request.',
+        429: 'Too many requests. Wait before retrying.',
+    }
+    requireThat(response.ok, 'HTTP ' + response.status + '. ' + (errors[response.status] || 'Request failed.'))
+    requireThat(!expectedStatus || response.status === expectedStatus, 'Unexpected response status.')
+    let result
+    try { result = await response.json() } catch { throw new ClientError('Expected a JSON response.') }
+    requireThat(result && typeof result === 'object' && !JSON.stringify(result).includes(token), 'Invalid server response.')
+    if (path === 'pairing' || path === 'requests' || (path === 'state' && result.pending)) {
+        // Compare times from the same clock even if a teammate's laptop is behind.
+        const serverTime = Date.parse(response.headers.get('date'))
+        const now = Number.isFinite(serverTime) ? serverTime : Date.now()
+        const lifetime = path === 'pairing' ? 60 * 60_000 : 10 * 60_000
+        const valid = positive(result.expiresAt) && result.expiresAt > now &&
+            result.expiresAt <= now + lifetime + 5000
+        if (!valid && path === 'requests' && identifier(result.id)) {
+            try {
+                await request({ root, token }, 'requests/' + result.id, 'DELETE')
+            } catch {
+                throw new ClientError('Invalid pairing expiration. Ask the owner to dismiss this request.')
+            }
+        }
+        requireThat(valid, 'Invalid pairing expiration.')
+    }
+    return result
+}
+
+async function print(result) {
+    const line = JSON.stringify(result, (key, value) => /^(token|authorization)$/i.test(key) ? undefined : value)
+    await new Promise((resolve, reject) => process.stdout.write(line + '\n', error => error ? reject(error) : resolve()))
+}
+
+function privateFile(path, directory = false) {
+    const stat = lstatSync(path)
+    requireThat(directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1, 'Expected a regular private path.')
+    if (process.getuid) {
+        requireThat(stat.uid === process.getuid() && (stat.mode & 0o077) === 0, 'Only your user may access the profile directory and files.')
+    }
+}
+
+
+const codePattern = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
+const validCode = value => typeof value === 'string' && codePattern.test(value)
+
+
+function cohortCode(input) {
+    requireThat(/^[A-HJ-NP-Z2-9]{4}-?[A-HJ-NP-Z2-9]{4}$/i.test(input), 'Use the cohort code from the prompt.')
+    return (input.slice(0, 4) + '-' + input.slice(-4)).toUpperCase()
+}
+
+function displayName(value) {
+    requireThat(typeof value === 'string' && !/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value),
+        'Choose a visible agent name.')
+    const name = value.normalize('NFKC').trim()
+    requireThat(name && name.length <= 64, 'Use an agent name of 1–64 characters.')
+    return name
+}
+
+function pendingStatus(result, name, cohort) {
+    const { pending, id, verification, expiresAt } = result
+    requireThat(pending === true && typeof id === 'string' &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) &&
+        validCode(verification) && verification !== cohort, 'Invalid pairing response.')
+    return { pending, name, verification, expiresAt }
+}
+
+async function enroll(command, args, file) {
+    const [url, inputName, option, role] = args
+    const pairing = command === 'request'
+    if (pairing) requireThat(args.length === 3, 'Usage: request URL NAME CODE')
+    else requireThat(args.length === 4 && option === '--role' && ['coordinator', 'member'].includes(role) &&
+        inputName.trim() && inputName.length <= 64, 'Usage: join URL NAME --role coordinator|member')
+    const root = baseUrl(url)
+    const name = pairing ? displayName(inputName) : inputName
+    const code = pairing ? cohortCode(option) : undefined
+    const exists = 'This profile already exists. Run state or choose another --profile.'
+    requireThat(!lstatSync(file, { throwIfNoEntry: false }), exists)
+    const token = pairing ? randomBytes(32).toString('base64url') : await stdin(true)
+    requireThat(credential(token), 'Read only the invitation code from stdin.')
+
+    let handle
+    try { handle = openSync(file, 'wx', 0o600) } catch (err) {
+        if (err.code === 'EEXIST') throw new ClientError(exists)
+        throw err
+    }
+    let saved = false
+    try {
+        // Verify space and writeback before enrollment. A positional write
+        // leaves the offset at zero. Any unused padding is JSON whitespace.
+        const profile = { root, id: '', token: '' }
+        if (pairing) profile.name = name
+        const space = Buffer.alloc(Buffer.byteLength(JSON.stringify(profile)) + 128 + 256, 32)
+        requireThat(writeSync(handle, space, 0, space.length, 0) === space.length, 'Check available profile storage.')
+        fsyncSync(handle)
+        let output
+        if (pairing) {
+            const result = await request({ root, token }, 'requests', 'POST', { name, code }, 201)
+            output = pendingStatus(result, name, code)
+            profile.id = result.id
+            profile.token = token
+        } else {
+            const result = await request({ root, token }, 'join', 'POST', { name, role })
+            requireThat(identifier(result.id) && result.role === role && credential(result.token), 'Invalid join response.')
+            output = { id: result.id, role }
+            profile.id = result.id
+            profile.token = result.token
+        }
+        try {
+            writeFileSync(handle, JSON.stringify(profile))
+            saved = true
+            fsyncSync(handle)
+        } catch {
+            throw new ClientError(pairing
+                ? 'Could not confirm the profile save. Try state. If unavailable, ask the owner to dismiss this request.'
+                : 'Joined, but could not confirm the profile save. Try state. If unavailable, ask the owner to revoke this agent and issue a new invitation.')
+        }
+        await print(output)
+    } finally {
+        closeSync(handle)
+        if (!saved) unlinkSync(file)
+    }
+}
+
+async function invite(session) {
+    const { code, clientHash, expiresAt } = await request(session, 'pairing', 'POST', {})
+    requireThat(validCode(code) && typeof clientHash === 'string' && /^[0-9a-f]{64}$/.test(clientHash),
+        'Invalid cohort prompt.')
+    const prompt = `Read ${session.root}/start and join Worker Elves cohort ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`
+    await print({ prompt, expiresAt })
+}
+
+async function state(session) {
+    const result = await request(session, 'state')
+    requireThat(result.id === session.id, 'Invalid agent identity.')
+    if ('pending' in result) return print(pendingStatus(result, displayName(session.name)))
+    requireThat(['coordinator', 'member'].includes(result.role) && Array.isArray(result.members) &&
+        (!session.name || result.members.some(m => m?.id === session.id && m.role === result.role)), 'Invalid agent state.')
+    return print(result)
+}
+
+function cursor(path) {
+    try {
+        privateFile(path)
+        const after = Number(readFileSync(path, 'utf8'))
+        requireThat(positive(after) || after === 0, 'Invalid message cursor.')
+        return after
+    } catch (err) {
+        if (err.code === 'ENOENT') return 0
+        throw err
+    }
+}
+
+async function messages(session, path, seconds) {
+    const deadline = Date.now() + seconds * 1000
+    let after = cursor(path)
+    const unread = []
+    for (;;) {
+        const { messages } = await request(session, 'messages?after=' + after)
+        requireThat(Array.isArray(messages) && messages.length <= 100, 'Invalid messages response.')
+        for (const item of messages) {
+            requireThat(positive(item?.id) && item.id > after, 'Invalid message order.')
+            after = item.id
+        }
+        if (!seconds) {
+            unread.push(...messages)
+            // Follow full pages up to the retained history bound. Print before acknowledging.
+            if (messages.length === 100 && unread.length < 2000) continue
+            await print({ messages: unread, morePossible: unread.length === 2000 })
+            if (after > cursor(path)) {
+                const temp = path + '.' + randomBytes(12).toString('hex')
+                writeFileSync(temp, String(after), { flag: 'wx', mode: 0o600 })
+                renameSync(temp, path)
+            }
+            return
+        }
+        if (messages.some(item => item.from !== session.id)) return print({ pending: true })
+        const wait = deadline - Date.now()
+        if (wait <= 0) return print({ pending: false })
+        if (messages.length < 100) await sleep(Math.min(wait, 10000))
+    }
+}
+
+async function main(args) {
+    const option = args.indexOf('--profile')
+    const profile = option === -1 ? 'default' : args.splice(option, 2)[1]
+    requireThat(typeof profile === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$/.test(profile), 'Choose a simple profile name.')
+    const command = args.shift()
+    if (!command || ['--help', '-h', 'help'].includes(command)) return process.stdout.write(help)
+    const dir = process.env.WORKER_ELVES_HOME || join(homedir(), '.worker-elves')
+    requireThat(isAbsolute(dir), 'WORKER_ELVES_HOME must be an absolute private directory.')
+    const file = join(dir, profile + '.json')
+    const enrolling = command === 'join' || command === 'request'
+    if (enrolling) mkdirSync(dir, { recursive: true, mode: 0o700 })
+    privateFile(dir, true)
+    if (enrolling) return enroll(command, args, file)
+
+    privateFile(file)
+    const session = JSON.parse(readFileSync(file, 'utf8'))
+    requireThat(credential(session.token) && identifier(session.id) && baseUrl(session.root) === session.root &&
+        !session.root.includes(session.token) && !session.name?.includes(session.token), 'Invalid profile.')
+    const [target] = args
+    if (command === 'state' && !args.length) return state(session)
+    if (command === 'invite' && !args.length) return invite(session)
+    if (command === 'read' && !args.length) return messages(session, file + '.cursor', 0)
+    if (command === 'watch' && args.length <= 1) {
+        const seconds = Number(target ?? 60)
+        requireThat(positive(seconds) && seconds <= 300, 'Watch duration must be 1–300 seconds.')
+        return messages(session, file + '.cursor', seconds)
+    }
+    if (command === 'send' && args.length === 1 && identifier(target)) {
+        const body = await stdin()
+        requireThat(body.length && body.length <= 4000, 'Message must contain 1–4000 characters.')
+        return print(await request(session, 'messages', 'POST', { to: target, body }))
+    }
+    if ((command === 'add' && !args.length) || (command === 'update' && args.length === 1 && identifier(target))) {
+        let data
+        try { data = JSON.parse(await stdin()) } catch { throw new ClientError('Read a JSON object from stdin.') }
+        requireThat(data && typeof data === 'object' && !Array.isArray(data), 'Expected a JSON object.')
+        if (command === 'add') return print(await request(session, 'cards', 'POST', data))
+        requireThat(positive(data.revision), 'Supply the current card revision from state.')
+        return print(await request(session, 'cards/' + target, 'PATCH', data))
+    }
+    throw new ClientError('Unknown command or arguments. Run node elf.mjs help.')
+}
+
+main(process.argv.slice(2)).catch(error => {
+    const message = error instanceof ClientError ? error.message
+        : error.code === 'ENOENT' ? 'Missing local profile. Join first or choose an existing --profile.'
+        : 'Check your local profile and terminal.'
+    console.error(JSON.stringify({ error: message }))
+    process.exitCode = 1
+})

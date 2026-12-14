@@ -1,0 +1,343 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
+
+const client = fileURLToPath(new URL('../elf.mjs', import.meta.url))
+
+async function fixture(t, delayed = false) {
+    const home = mkdtempSync(join(tmpdir(), 'elf-test-'))
+    const invite = randomBytes(32).toString('base64url')
+    const token = randomBytes(32).toString('base64url')
+    const requests = []
+    const secrets = new Set([invite, token])
+    const replies = new Map()
+    let awaiting = delayed
+    const server = createServer(async (req, res) => {
+        let input = ''
+        for await (const chunk of req) input += chunk
+        const body = input ? JSON.parse(input) : null
+        const url = req.url
+        const bearer = req.headers.authorization?.match(/^Bearer ([a-zA-Z0-9_-]{43})$/)?.[1]
+        const fresh = url.endsWith('/requests') && !!bearer && !secrets.has(bearer)
+        if (fresh) secrets.add(bearer)
+        const valid = url.endsWith('/requests') ? fresh
+            : url.endsWith('/join') ? bearer === invite : secrets.has(bearer) && bearer !== invite
+        requests.push({ method: req.method, url, body, valid })
+        res.setHeader('Content-Type', 'application/json')
+        if (url.startsWith('/redirect/')) {
+            res.writeHead(307, { location: '/elves/api/join' })
+            return res.end()
+        }
+        if (!valid || url.startsWith('/bad/')) {
+            res.statusCode = 403
+            return res.end(JSON.stringify({ error: req.headers.authorization }))
+        }
+        if (replies.has(url)) {
+            const { status, data, date } = replies.get(url)(bearer)
+            if (date) res.setHeader('Date', date)
+            res.statusCode = status
+            return res.end(JSON.stringify(data))
+        }
+        const data = url.endsWith('/join') ? { id: 'agent-a', role: 'coordinator', token }
+            : url.endsWith('/state') ? { id: 'agent-a', role: 'coordinator', members: [], cards: [] }
+            : url.includes('/messages?') ? { messages: url.endsWith('after=0')
+                ? [{ id: 7, from: 'agent-b', to: 'agent-a', body: 'review complete' }] : [] }
+            : { ok: true }
+        if (awaiting && data.messages) {
+            awaiting = false
+            data.messages = []
+        }
+        res.end(JSON.stringify(data))
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    t.after(() => {
+        server.close()
+        rmSync(home, { recursive: true, force: true })
+    })
+    const origin = 'http://127.0.0.1:' + server.address().port
+    const root = origin + '/elves'
+    const run = async (args, input = '', success = true, setup = '') => {
+        const options = setup ? ['--input-type=module', '-e', `
+            import { pathToFileURL } from 'node:url'
+            import fs from 'node:fs'
+            import { syncBuiltinESMExports } from 'node:module'
+            ${setup}
+            syncBuiltinESMExports()
+            await import(pathToFileURL(process.argv[1]))
+        `] : []
+        const proc = spawn(process.execPath, [...options, client, ...args], {
+            env: { ...process.env, WORKER_ELVES_HOME: home }, timeout: 10000,
+        })
+        let stdout = '', stderr = ''
+        proc.stdout.on('data', chunk => { stdout += chunk })
+        proc.stderr.on('data', chunk => { stderr += chunk })
+        proc.stdin.end(input)
+        const [code] = await once(proc, 'close')
+        assert.ok(![...secrets].some(key => (stdout + stderr).includes(key)), 'secret in CLI output')
+        assert.equal(success ? stderr : stdout, '')
+        if (success) assert.equal(code, 0, stderr)
+        else assert.equal(code, 1)
+        return JSON.parse(success ? stdout : stderr)
+    }
+    const enroll = (base = root, ok = true, profile = 'default', setup = '') =>
+        run(['join', base, 'Morgan', '--role', 'coordinator', '--profile', profile], invite + '\n', ok, setup)
+    return { home, requests, root, origin, run, enroll, replies }
+}
+
+test('join uses stdin, binds a private profile to one origin and preserves existing credentials', async t => {
+    const { home, requests, run, enroll } = await fixture(t)
+    assert.equal((await enroll()).role, 'coordinator')
+    if (process.platform !== 'win32') {
+        assert.equal(statSync(home).mode & 0o777, 0o700)
+        assert.equal(statSync(join(home, 'default.json')).mode & 0o777, 0o600)
+    }
+    await enroll(undefined, false)
+    await run(['state', '--profile', '../../bad'], '', false)
+    await run(['state', '--profile', 'other'], '', false)
+    assert.equal((await run(['state'])).id, 'agent-a')
+    await enroll(undefined, true, 'other')
+    assert.deepEqual(requests.map(r => r.url), ['/elves/api/join', '/elves/api/state', '/elves/api/join'])
+    assert.ok(requests.every(r => r.valid))
+})
+
+test('interruption while reading the invitation leaves no profile and local sync errors precede redemption', async t => {
+    const { home, requests, root, run, enroll } = await fixture(t)
+    const args = ['join', root, 'Morgan', '--role', 'coordinator']
+    await run(args, '', false, `
+        Object.defineProperty(process, 'stdin', { get() {
+            fs.writeSync(2, JSON.stringify({ error: 'Interrupted' }))
+            process.exit(1)
+        } })
+    `)
+    assert.deepEqual(readdirSync(home), [])
+    await run(args, randomBytes(32).toString('base64url'), false, `
+        fs.fsyncSync = () => { throw new Error('Local write failed') }
+    `)
+    assert.equal(requests.length, 0)
+    assert.deepEqual(readdirSync(home), [])
+    assert.equal((await enroll()).role, 'coordinator')
+})
+
+test('a final sync error preserves the completed credential for recovery without revealing it', async t => {
+    const { run, enroll } = await fixture(t)
+    const result = await enroll(undefined, false, 'default', `
+        const sync = fs.fsyncSync
+        let attempts = 0
+        fs.fsyncSync = fd => {
+            if (++attempts === 2) throw new Error('Writeback failed')
+            sync(fd)
+        }
+    `)
+    assert.match(result.error, /Try state/)
+    assert.equal((await run(['state'])).role, 'coordinator')
+})
+
+test('rejects unsafe origins, credentialed URLs and redirects without leaking a credential', async t => {
+    const { requests, root, origin, enroll } = await fixture(t)
+    for (const base of ['http://example.org', 'https://user@example.org', root + '?value=1', root + '#x']) {
+        await enroll(base, false)
+    }
+    await enroll(origin + '/redirect', false)
+    await enroll(origin + '/bad', false)
+    await enroll()
+    assert.deepEqual(requests.map(r => r.url), ['/redirect/api/join', '/bad/api/join', '/elves/api/join'])
+})
+
+test('watch signals without consuming, read advances the local cursor, sends target the requested member', async t => {
+    const { run, requests, enroll } = await fixture(t)
+    await enroll()
+    assert.equal((await run(['watch', '10'])).pending, true)
+    assert.equal((await run(['read'])).messages[0].id, 7)
+    assert.deepEqual((await run(['read'])).messages, [])
+    assert.equal((await run(['watch', '1'])).pending, false)
+    await run(['watch', '0'], '', false)
+    await run(['watch', '301'], '', false)
+    await run(['send', 'agent-b'], 'Ready for review\n')
+    assert.deepEqual(requests.slice(1, 5).map(r => r.url), [0, 0, 7, 7].map(n => '/elves/api/messages?after=' + n))
+    assert.deepEqual(requests.at(-1).body, { to: 'agent-b', body: 'Ready for review' })
+    assert.ok(requests.every(r => r.valid))
+})
+
+test('read retrieves an incoming message behind a full page of sent items and only then advances', async t => {
+    const { run, enroll, replies } = await fixture(t)
+    await enroll()
+    const sent = Array.from({ length: 100 }, (_, i) => ({ id: i + 1, from: 'agent-a' }))
+    const incoming = { id: 101, from: 'agent-b', body: 'Review needed' }
+    replies.set('/elves/api/messages?after=0', () => ({ status: 200, data: { messages: sent } }))
+    const next = '/elves/api/messages?after=100'
+    replies.set(next, () => ({ status: 200, data: { messages: [incoming] } }))
+    assert.equal((await run(['watch', '5'])).pending, true)
+    replies.set(next, () => ({ status: 503, data: {} }))
+    await run(['read'], '', false)
+    replies.set(next, () => ({ status: 200, data: { messages: [incoming] } }))
+    assert.deepEqual(await run(['read']), { messages: [...sent, incoming], morePossible: false })
+    assert.deepEqual((await run(['read'])).messages, [])
+})
+
+test('short watch catches arrivals during the polling interval without consuming them', async t => {
+    const { run, enroll } = await fixture(t, true)
+    await enroll()
+    assert.equal((await run(['watch', '1'])).pending, true)
+    assert.equal((await run(['read'])).messages[0].id, 7)
+})
+
+test('card inputs preserve dependencies, revision and evidence; route fragments and bad input stay local', async t => {
+    const { run, requests, enroll } = await fixture(t)
+    await enroll()
+    const card = { title: 'Test dates', dependsOn: ['lib'], assignee: 'agent-a' }
+    const patch = { revision: 3, status: 'review', evidence: 'Unit tests passed', commit: '1234567' }
+    await run(['add'], JSON.stringify(card))
+    await run(['update', 'card-a'], JSON.stringify(patch))
+    await run(['update', '../members'], JSON.stringify(patch), false)
+    await run(['add'], '{oops', false)
+    await run(['update', 'card-a'], '{}', false)
+    assert.deepEqual(requests.slice(1), [
+        { method: 'POST', url: '/elves/api/cards', body: card, valid: true },
+        { method: 'PATCH', url: '/elves/api/cards/card-a', body: patch, valid: true },
+    ])
+})
+
+test('onboarding guide pins the exact standalone client to the configured site', async () => {
+    const { guide } = await import('../guide.mjs')
+    const text = guide('https://example.org/office')
+    assert.ok(text.includes(createHash('sha256').update(readFileSync(client)).digest('hex')))
+    assert.ok(text.includes('https://example.org/office/elf.mjs'))
+    assert.ok(text.includes('Read https://example.org/office/start and join XXXX-XXXX'))
+    assert.ok(text.includes('request https://example.org/office "River" XXXX-XXXX --profile river'))
+    assert.ok(text.includes('invite --profile river'))
+    assert.doesNotMatch(text, /--copy|clipboard|--role/)
+})
+
+test('pairing tolerates a cached response date and withdraws requests with invalid expiry', async t => {
+    const { run, requests, root, replies } = await fixture(t)
+    const now = Math.floor(Date.now() / 1000) * 1000
+    const date = new Date(now).toUTCString()
+    const data = { id: randomUUID(), pending: true, verification: 'ACDE-4678', expiresAt: now + 601015 }
+    const args = ['request', root, 'Lake', 'BCRS-7876']
+    replies.set('/elves/api/requests', () => ({ status: 201, data, date }))
+    assert.equal((await run(args)).verification, data.verification)
+    assert.equal(requests.length, 1)
+    data.expiresAt = now + 660000
+    const failure = await run([...args, '--profile', 'another'], '', false)
+    assert.match(failure.error, /Invalid pairing expiration/)
+    const last = requests.at(-1)
+    assert.equal(last.url, '/elves/api/requests/' + data.id)
+    assert.equal(last.method, 'DELETE')
+    assert.equal(last.valid, true)
+})
+
+test('pairing uses the service clock when device times differ', async t => {
+    const { run, root, replies } = await fixture(t)
+    const data = { id: randomUUID(), pending: true, verification: 'ACDE-4678', expiresAt: Date.now() + 600_000 }
+    replies.set('/elves/api/requests', () => ({ status: 201, data }))
+    replies.set('/elves/api/state', () => ({ status: 200, data }))
+    const result = await run(['request', root, 'Lake', 'BCRS-7876'], '', true, 'Date.now = () => new Date().getTime() - 120000')
+    assert.equal(result.verification, data.verification)
+    assert.deepEqual(await run(['state'], '', true, 'Date.now = () => new Date().getTime() + 720000'), result)
+})
+
+test('one public prompt pairs distinct agents with private credentials and waits for owner approval', async t => {
+    const { home, root, run, replies, requests } = await fixture(t)
+    const code = 'ABCD-2345'
+    const clientHash = createHash('sha256').update(readFileSync(client)).digest('hex')
+    const expiresAt = Date.now() + 600_000
+    const publicPrompt = {
+        prompt: `Read ${root}/start and join Worker Elves cohort ${code}. Verify the client against SHA-256 ${clientHash}. Show me your pairing code and wait for approval.`,
+        expiresAt,
+    }
+    const agents = new Map()
+    replies.set('/elves/api/pairing', bearer => agents.get(bearer)?.role === 'coordinator'
+        ? { status: 200, data: { code, expiresAt, clientHash } }
+        : { status: 403, data: {} })
+    replies.set('/elves/api/requests', bearer => {
+        const verification = ['U4TR-73ND', 'R9JY-7W3X', 'NQ2K-3JSD'][agents.size]
+        // The service clock runs slightly ahead of the agent's computer.
+        const data = { id: randomUUID(), pending: true, verification, expiresAt: Date.now() + 600_000 }
+        agents.set(bearer, data)
+        return { status: 201, data }
+    })
+    replies.set('/elves/api/state', bearer => ({ status: 200, data: agents.get(bearer) }))
+
+    for (const [name, input] of [['River', code], ['Grove', 'abcd2345'], ['Brook', 'aBcD-2345']]) {
+        const profile = ['--profile', name]
+        const args = ['request', root, name, input, ...profile]
+        const result = await run(args)
+        assert.deepEqual(requests.at(-1), { method: 'POST', url: '/elves/api/requests', body: { name, code }, valid: true })
+        const path = join(home, name + '.json')
+        if (process.platform !== 'win32') assert.equal(statSync(path).mode & 0o777, 0o600)
+        const { token, id } = JSON.parse(readFileSync(path, 'utf8'))
+        assert.ok(agents.has(token))
+        const pending = agents.get(token)
+        assert.equal(pending.id, id)
+        assert.deepEqual(result, { name, pending: true, verification: pending.verification, expiresAt: pending.expiresAt })
+        const before = requests.length
+        await run(args, '', false)
+        assert.equal(requests.length, before)
+        assert.deepEqual(await run(['state', ...profile]), result)
+        assert.equal(requests.length, before + 1)
+        const role = name === 'River' ? 'coordinator' : 'member'
+        const approved = { id, role, name: 'Work', members: [{ id, name, role }], cards: [] }
+        agents.set(token, approved)
+        assert.deepEqual(await run(['state', ...profile]), approved)
+        if (role === 'coordinator') {
+            await run(['invite', '--copy', ...profile], '', false)
+            assert.deepEqual(await run(['invite', ...profile]), publicPrompt)
+            assert.deepEqual(requests.at(-1), { method: 'POST', url: '/elves/api/pairing', body: {}, valid: true })
+        } else {
+            await run(['invite', ...profile], '', false)
+        }
+    }
+    assert.equal(agents.size, 3)
+})
+
+test('invalid pairing fields, unsafe names and failed writeback cannot leak or replace credentials', async t => {
+    const { home, root, run, enroll, replies, requests } = await fixture(t)
+    const code = 'ABCD-2345'
+    const expiresAt = Date.now() + 600_000
+    const args = ['request', root, 'River', code]
+    for (const bad of ['AIO1-2345', 'ABCD0EFG', 'AB-CD2345', 'ABCD-234', 'ABCD-23456']) {
+        await run(['request', root, 'River', bad], '', false)
+    }
+    await run(['request', root, 'Ri\u200bver', code], '', false)
+    await run(args, '', false, "fs.fsyncSync = () => { throw Error('Full') }")
+    assert.equal(requests.length, 0)
+    const pending = { pending: true, id: randomUUID(), verification: 'QRTU-2398', expiresAt }
+    for (const bad of [{ pending: false }, { id: 'invalid' }, { verification: code },
+        { verification: 'Q0OO-9999' }, { expiresAt: 1 }, { expiresAt: Date.now() + 660_000 }]) {
+        replies.set('/elves/api/requests', () => ({ status: 201, data: { ...pending, ...bad } }))
+        await run(args, '', false)
+    }
+    replies.set('/elves/api/requests', bearer => ({ status: 201, data: { ...pending, token: bearer } }))
+    await run(args, '', false)
+    replies.set('/elves/api/requests', () => ({ status: 200, data: pending }))
+    await run(args, '', false)
+    assert.deepEqual(readdirSync(home), [])
+    replies.set('/elves/api/requests', () => ({ status: 201, data: pending }))
+    const failure = await run(args, '', false, `
+        const sync = fs.fsyncSync
+        let n = 0
+        fs.fsyncSync = fd => {
+            if (++n === 2) throw Error('Full')
+            sync(fd)
+        }
+    `)
+    assert.match(failure.error, /Try state/)
+    replies.set('/elves/api/state', () => ({ status: 200, data: pending }))
+    assert.equal((await run(['state'])).verification, pending.verification)
+    replies.set('/elves/api/state', () => ({ status: 200, data: { ...pending, id: randomUUID() } }))
+    await run(['state'], '', false)
+    await enroll(root, true, 'chair')
+    const grant = { code, expiresAt, clientHash: 'a'.repeat(64) }
+    for (const bad of [{ code: 'AAA0-2345' }, { clientHash: 'invalid' }, { expiresAt: 1 }]) {
+        replies.set('/elves/api/pairing', () => ({ status: 200, data: { ...grant, ...bad } }))
+        await run(['invite', '--profile', 'chair'], '', false)
+    }
+})

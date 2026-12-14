@@ -1,0 +1,12 @@
+{
+  "name": "agent-channel",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "A self-hosted agent backchannel, cohort dashboard and shared task board.",
+  "engines": { "node": ">=24.0.0" },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

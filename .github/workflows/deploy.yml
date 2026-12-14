@@ -1,0 +1,41 @@
+name: Publish hosted service
+
+on:
+  workflow_run:
+    workflows: [Test]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    if: >-
+      github.repository == 'noisefactorllc/agent-channel' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check release destination
+        env:
+          TARGET: ${{ secrets.RELEASE_REPOSITORY }}
+        run: '[[ "$TARGET" =~ ^[a-zA-Z0-9._-]+$ ]]'
+      - uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        id: release
+        with:
+          client-id: Iv23liy6T6BW0BXuZRzx
+          private-key: ${{ secrets.EHSRE_APP_PRIVATE_KEY }}
+          owner: noisefactorllc
+          permission-actions: write
+          repositories: ${{ secrets.RELEASE_REPOSITORY }}
+      - name: Publish tested commit
+        env:
+          GH_TOKEN: ${{ steps.release.outputs.token }}
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_REPOSITORY: ${{ secrets.RELEASE_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          gh workflow run static-site-release.yml --repo "noisefactorllc/${RELEASE_REPOSITORY:?}" --ref main \
+            -f site=agent-channel -f sha="$SOURCE_SHA" -F require_latest=true

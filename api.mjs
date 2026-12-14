@@ -1,0 +1,789 @@
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto'
+import { openSync, closeSync } from 'node:fs'
+import { isIP } from 'node:net'
+import { DatabaseSync } from 'node:sqlite'
+
+const minute = 60_000
+const hour = 60 * minute
+const day = 24 * hour
+const retention = 30 * day
+// Members can keep a board active while its owner is away. Keep the
+// existing browser credential lifetime independent of server-side expiry.
+const ownerLifetime = 365 * day
+// Bound text by encoded size independently of character limits. Leave space for
+// identities, indexes, page splits and transient writes under the database cap.
+const maxWorkspaces = 256
+const maxPending = 1024
+// A browser can be offline when the agent joins. Reserve the same absolute
+// cookie deadline for a successful claim while enforcing the shorter deadline
+// on the server until the invitation is redeemed.
+const cookieDeadline = pendingDeadline => pendingDeadline - hour + ownerLifetime
+const cardBudget = 512 * 1024
+const messageBudget = 512 * 1024
+const maxMessages = 2000
+const messageOverhead = 224
+const issue = () => randomBytes(32).toString('base64url')
+const hash = token => createHash('sha256').update(token).digest('hex')
+const validToken = token => typeof token === 'string' && /^[A-Za-z0-9_-]{43}$/.test(token)
+function shortCode() {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+  const code = Array.from(randomBytes(8), byte => alphabet[byte & 31]).join('')
+  return code.slice(0, 4) + '-' + code.slice(4)
+}
+const statuses = new Set(['ready', 'working', 'blocked', 'review', 'done'])
+const needsDependencies = status => ['working', 'review', 'done'].includes(status)
+
+class Problem extends Error {
+  constructor(status, message) {
+    super(message)
+    this.status = status
+  }
+}
+function check(value, status, message) {
+  if (!value) throw new Problem(status, message)
+}
+function fields(input, allowed) {
+  check(Object.keys(input).every(key => allowed.includes(key)), 400, 'Unexpected field')
+}
+function text(value, field, limit, required = false) {
+  check(typeof value === 'string' && value.length <= limit && !/\0/.test(value) &&
+    value.isWellFormed() && (!required || value.trim()), 400, 'Invalid ' + field)
+  return value.trim()
+}
+function displayName(value, field, limit) {
+  check(typeof value === 'string' && !/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u.test(value),
+    400, 'Invalid ' + field)
+  const name = text(value.normalize('NFKC'), field, limit, true)
+  const scripts = [/\p{Script=Latin}/u, /\p{Script=Cyrillic}/u, /\p{Script=Greek}/u]
+  check(scripts.filter(script => script.test(name)).length <= 1, 400, 'Choose a name without mixed scripts')
+  return name
+}
+async function readJson(req) {
+  check(/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || ''), 415, 'Send JSON')
+  const maxBytes = 49152
+  check(!req.headers['content-encoding'], 415, 'Send uncompressed JSON')
+  check(!(Number(req.headers['content-length']) > maxBytes), 413, 'Body too large')
+  const chunks = []
+  let size = 0
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length
+    check(size <= maxBytes, 413, 'Body too large')
+    chunks.push(chunk)
+  }
+  let data
+  try {
+    data = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)))
+  } catch {
+    throw new Problem(400, 'Invalid JSON')
+  }
+  check(data && typeof data === 'object' && !Array.isArray(data), 400, 'Send a JSON object')
+  return data
+}
+
+// Only enable forwarding behind a proxy that appends the actual peer address.
+function peer(req, trustProxy) {
+  const header = trustProxy && req.headers['x-forwarded-for']?.split(',').at(-1).trim()
+  const address = header && isIP(header) ? header : req.socket.remoteAddress
+  check(address && isIP(address), 400, 'Missing peer address')
+  if (isIP(address) !== 6) return address
+  const ip = new URL('http://[' + address + ']').hostname.slice(1, -1)
+  const [left, right] = ip.split('::').map(part => part ? part.split(':') : [])
+  const groups = right ? [...left, ...Array(8 - left.length - right.length).fill('0'), ...right] : left
+  if (groups.slice(0, 6).join(':') === '0:0:0:0:0:ffff') {
+    return groups.slice(6).flatMap(hex => [parseInt(hex, 16) >> 8, parseInt(hex, 16) & 255]).join('.')
+  }
+  return groups.slice(0, 4).join(':')
+}
+// Each rate has its own fixed window and bounded FIFO. Keep the insertion
+// order in a ring so admission never scans the other peers for expired keys.
+const peerKeys = 32_768
+const workspaceKeys = Math.max(peerKeys, maxWorkspaces + maxPending)
+// Allow for current members and joins on either side of an hourly boundary.
+const actorKeys = Math.max(peerKeys, maxWorkspaces * 128 * 3)
+function limiter(limit, duration = minute, capacity = peerKeys) {
+  const buckets = new Map()
+  const order = []
+  let cursor = 0
+  return key => {
+    const now = Date.now()
+    let entry = buckets.get(key)
+    if (!entry || entry.until <= now) {
+      const oldest = order[cursor]
+      // An expired key may already have a fresh entry later in the ring.
+      if (oldest && buckets.get(oldest.key) === oldest) buckets.delete(oldest.key)
+      entry = { key, used: 0, until: now + duration }
+      buckets.set(key, entry)
+      order[cursor] = entry
+      cursor = (cursor + 1) % capacity
+    }
+    check(++entry.used <= limit, 429, 'Too many requests. Please try later.')
+  }
+}
+
+const schema = `
+  PRAGMA busy_timeout = 4000;
+  PRAGMA foreign_keys = ON;
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = NORMAL;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA journal_size_limit = 8388608;
+  PRAGMA max_page_count = 262144;
+  CREATE TABLE IF NOT EXISTS workspaces (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT NOT NULL UNIQUE,
+    expires INTEGER NOT NULL, recovery TEXT UNIQUE, recoveryExpires INTEGER,
+    pending INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX IF NOT EXISTS workspaces_by_expiry ON workspaces(expires);
+  CREATE TABLE IF NOT EXISTS admission_key (
+    id INTEGER PRIMARY KEY CHECK (id=1), salt BLOB NOT NULL
+  );
+  INSERT OR IGNORE INTO admission_key VALUES(1,randomblob(32));
+  CREATE TABLE IF NOT EXISTS admissions (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    network BLOB NOT NULL, prefix BLOB
+  );
+  CREATE INDEX IF NOT EXISTS admissions_by_network ON admissions(network);
+  CREATE TABLE IF NOT EXISTS pairing (
+    workspace TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+    code TEXT NOT NULL UNIQUE, expiresAt INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS requests (
+    id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, verification TEXT NOT NULL UNIQUE, expiresAt INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS requests_by_team ON requests(workspace);
+  CREATE INDEX IF NOT EXISTS requests_by_expiry ON requests(expiresAt);
+  CREATE TABLE IF NOT EXISTS recent_keys (
+    digest TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE, expiresAt INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS recent_keys_by_team ON recent_keys(workspace);
+  CREATE INDEX IF NOT EXISTS recent_keys_by_expiry ON recent_keys(expiresAt);
+  CREATE TABLE IF NOT EXISTS invites (
+    id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
+    issuer TEXT NOT NULL, role TEXT NOT NULL, digest TEXT NOT NULL UNIQUE, expiresAt INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS invites_by_team ON invites(workspace);
+  CREATE TABLE IF NOT EXISTS members (
+    id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
+    name TEXT NOT NULL COLLATE NOCASE, role TEXT NOT NULL, lastSeen INTEGER NOT NULL,
+    joinedAfter INTEGER NOT NULL DEFAULT 0, digest TEXT NOT NULL UNIQUE, UNIQUE(workspace, name)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS one_coordinator ON members(workspace) WHERE role = 'coordinator';
+  CREATE TABLE IF NOT EXISTS cards (
+    id TEXT PRIMARY KEY, workspace TEXT NOT NULL REFERENCES workspaces(id),
+    title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, assignee TEXT NOT NULL,
+    dependsOn TEXT NOT NULL, revision INTEGER NOT NULL, evidence TEXT NOT NULL, "commit" TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS cards_by_team ON cards(workspace);
+  CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, workspace TEXT NOT NULL REFERENCES workspaces(id),
+    sender TEXT NOT NULL, recipient TEXT NOT NULL, body TEXT NOT NULL, createdAt INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS messages_by_team ON messages(workspace, id);
+  CREATE TRIGGER IF NOT EXISTS expire_team BEFORE DELETE ON workspaces BEGIN
+    DELETE FROM members WHERE workspace=OLD.id;
+    DELETE FROM invites WHERE workspace=OLD.id;
+    DELETE FROM cards WHERE workspace=OLD.id;
+    DELETE FROM messages WHERE workspace=OLD.id;
+  END;
+`
+
+function listCards(db, workspace) {
+  return db.prepare('SELECT id, title, description, status, assignee, dependsOn, revision, evidence, "commit" FROM cards WHERE workspace=? ORDER BY rowid')
+    .all(workspace).map(c => ({ ...c, dependsOn: JSON.parse(c.dependsOn) }))
+}
+
+function cardBytes(card) {
+  return 224 + [card.title, card.description, card.evidence, card.commit, JSON.stringify(card.dependsOn)]
+    .reduce((sum, value) => sum + Buffer.byteLength(value), 0)
+}
+
+function changeCard(db, workspace, actor, method, id, input, url) {
+  const cards = listCards(db, workspace)
+  const byId = new Map(cards.map(card => [card.id, card]))
+  const existing = id && byId.get(id)
+  if (id) check(existing, 404, 'Card not found')
+  const patch = method === 'PATCH'
+  if (actor.role === 'member') {
+    check(patch && existing.assignee === actor.id, 403, 'Only update your own assignments')
+    fields(input, ['revision', 'status', 'evidence', 'commit'])
+  }
+  if (method === 'DELETE') {
+    check(url.searchParams.get('revision') === String(existing.revision), 409, 'Reload this card before deleting')
+    check(!cards.some(c => c.dependsOn.includes(id)), 409, 'Another card depends on this one')
+    db.prepare('DELETE FROM cards WHERE workspace=? AND id=?').run(workspace, id)
+    return { ok: true }
+  }
+  const allowed = ['title', 'description', 'assignee', 'dependsOn', 'status', 'commit', 'evidence']
+  if (patch) {
+    check(input.revision === existing.revision, 409, 'Reload this card before editing')
+    allowed.push('revision')
+  } else {
+    check(cards.length < 500, 409, 'Card limit reached')
+  }
+  fields(input, allowed)
+  const card = {
+    title: '', description: '', assignee: '', dependsOn: [], status: 'ready', commit: '', evidence: '',
+    ...existing, ...input, id: id || randomUUID(), revision: (existing?.revision || 0) + 1
+  }
+  card.title = text(card.title, 'title', 180, true)
+  card.description = text(card.description, 'description', 4000)
+  card.evidence = text(card.evidence, 'evidence', 4000)
+  check(typeof card.commit === 'string' && /^(?:[a-f0-9]{7,64})?$/i.test(card.commit), 400, 'Invalid commit')
+  if (existing && existing.commit !== card.commit && !Object.hasOwn(input, 'evidence')) card.evidence = ''
+  check(statuses.has(card.status), 400, 'Invalid status')
+  check(typeof card.assignee === 'string' && (!card.assignee ||
+    db.prepare('SELECT 1 FROM members WHERE workspace=? AND id=?').get(workspace, card.assignee)), 400, 'Invalid assignee')
+  check(Array.isArray(card.dependsOn) && card.dependsOn.length <= 32 &&
+    new Set(card.dependsOn).size === card.dependsOn.length && card.dependsOn.every(key => byId.has(key)),
+    400, 'Invalid dependencies')
+
+  const pending = [...card.dependsOn]
+  const seen = new Set()
+  while (pending.length) {
+    const key = pending.pop()
+    check(key !== id, 409, 'A card cannot depend on itself')
+    if (seen.has(key)) continue
+    seen.add(key)
+    pending.push(...byId.get(key).dependsOn)
+  }
+  if (needsDependencies(card.status)) {
+    check(card.dependsOn.every(key => byId.get(key).status === 'done'), 409, 'Finish dependencies first')
+  }
+  if (existing?.status === 'done' && card.status !== 'done') {
+    check(!cards.some(c => c.dependsOn.includes(id) && needsDependencies(c.status)), 409, 'Reopen dependent cards first')
+  }
+  const used = cards.reduce((bytes, entry) => bytes + cardBytes(entry), 0)
+  const delta = cardBytes(card) - (existing ? cardBytes(existing) : 0)
+  check(delta <= 0 || used + delta <= cardBudget, 409, 'Card storage limit reached. Shorten or remove a card.')
+  const data = [card.title, card.description, card.assignee, JSON.stringify(card.dependsOn),
+    card.status, card.commit, card.evidence, card.revision, workspace, card.id]
+  if (patch) {
+    db.prepare('UPDATE cards SET title=?,description=?,assignee=?,dependsOn=?,status=?,"commit"=?,evidence=?,revision=? WHERE workspace=? AND id=?').run(...data)
+  } else {
+    db.prepare('INSERT INTO cards (title,description,assignee,dependsOn,status,"commit",evidence,revision,workspace,id) VALUES (?,?,?,?,?,?,?,?,?,?)').run(...data)
+  }
+  return card
+}
+
+export function createApi({ dbPath, origin, basePath, trustProxy = false, clientHash }) {
+  const secure = new URL(origin).protocol === 'https:'
+  const root = basePath || '/'
+  const cookieName = (secure ? (root === '/' ? '__Host-' : '__Secure-') : '') + 'channel_owner'
+  const cookieLimit = limiter(1200)
+  const traffic = limiter(1200)
+  const mutations = limiter(300)
+  const ownerTraffic = limiter(1200)
+  const ownerMutations = limiter(300)
+  const createLimit = limiter(4, hour)
+  const requestLimit = limiter(32)
+  const workspaceRequests = limiter(128, hour, workspaceKeys)
+  const joins = limiter(128, hour, workspaceKeys)
+  const ownerWrites = limiter(90, minute, workspaceKeys)
+  const actorWrites = limiter(90, minute, actorKeys)
+  const workspaceWrites = limiter(240, minute, workspaceKeys)
+  if (dbPath !== ':memory:') closeSync(openSync(dbPath, 'a', 0o600))
+  const db = new DatabaseSync(dbPath)
+  db.exec(schema)
+  if (!db.prepare('PRAGMA table_info(admissions)').all().some(col => col.name === 'prefix')) {
+    db.exec('ALTER TABLE admissions ADD COLUMN prefix BLOB')
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS admissions_by_prefix ON admissions(prefix) WHERE prefix IS NOT NULL')
+  const salt = db.prepare('SELECT salt FROM admission_key WHERE id=1').get().salt
+  if (!db.prepare('PRAGMA table_info(members)').all().some(col => col.name === 'joinedAfter')) {
+    db.exec(`BEGIN IMMEDIATE;
+      ALTER TABLE members ADD COLUMN joinedAfter INTEGER NOT NULL DEFAULT 0;
+      UPDATE members SET joinedAfter=(SELECT coalesce(max(id),0) FROM messages);
+      COMMIT;`)
+  }
+
+  if (!db.prepare('PRAGMA table_info(workspaces)').all().some(col => col.name === 'pending')) {
+    db.exec(`BEGIN IMMEDIATE;
+      ALTER TABLE workspaces ADD COLUMN pending INTEGER NOT NULL DEFAULT 0;`)
+    db.prepare(`UPDATE workspaces SET pending=1, expires=min(expires,?)
+      WHERE NOT EXISTS (SELECT 1 FROM members WHERE workspace=workspaces.id)
+        AND NOT EXISTS (SELECT 1 FROM cards WHERE workspace=workspaces.id)
+        AND NOT EXISTS (SELECT 1 FROM messages WHERE workspace=workspaces.id)`).run(Date.now() + hour)
+    db.exec(`UPDATE invites SET expiresAt=min(expiresAt, (SELECT expires FROM workspaces WHERE id=invites.workspace));
+      UPDATE workspaces SET recoveryExpires=min(recoveryExpires, expires);
+      COMMIT;`)
+  }
+
+  // Clamp legacy leases once. Reopening cannot extend an existing deadline.
+  const opened = Date.now()
+  db.prepare(`UPDATE workspaces SET expires=min(expires, CASE
+    WHEN EXISTS (SELECT 1 FROM cards WHERE workspace=workspaces.id) THEN ? ELSE ? END)
+    WHERE pending=0 AND expires>?`).run(opened + retention, opened + day, opened + day)
+
+  // Preserve the displayed check-in cadence without syncing every agent poll.
+  db.exec(`CREATE TEMP TABLE pending_seen (id TEXT PRIMARY KEY, lastSeen INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TEMP TABLE activity (workspace TEXT PRIMARY KEY, deadline INTEGER NOT NULL) WITHOUT ROWID;
+    CREATE TEMP VIEW current_members AS
+      SELECT m.id,m.name,m.workspace,m.role,m.digest,m.joinedAfter,coalesce(p.lastSeen,m.lastSeen) AS lastSeen
+      FROM members m LEFT JOIN pending_seen p ON p.id=m.id;`)
+  const due = db.prepare('SELECT 1 FROM workspaces WHERE expires<=? LIMIT 1')
+  let nextFlush = opened + minute
+  function maintain(now, closing = false) {
+    const expired = due.get(now)
+    if (!expired && !closing && now < nextFlush) return
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      db.exec(`UPDATE members SET lastSeen=p.lastSeen FROM pending_seen p
+        WHERE members.id=p.id AND members.lastSeen<p.lastSeen;
+        DELETE FROM pending_seen;
+        UPDATE workspaces SET expires=a.deadline FROM activity a
+        WHERE workspaces.id=a.workspace AND workspaces.expires<a.deadline
+          AND EXISTS (SELECT 1 FROM cards WHERE workspace=workspaces.id);
+        DELETE FROM activity;`)
+      if (expired) db.prepare('DELETE FROM workspaces WHERE expires<=?').run(now)
+      db.exec('COMMIT')
+      nextFlush = now + minute
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK')
+      throw error
+    }
+  }
+  maintain(opened)
+
+  // Renewals from another tab may arrive late. Each grant has its own cookie
+  // name so an obsolete response cannot replace a newer, rotated grant.
+  function ownerCookie(token, lifetime, legacy = false) {
+    const name = legacy ? cookieName : cookieName + '_' + hash(token).slice(0, 16)
+    return name + '=' + (lifetime ? token : '') + '; Path=' + root +
+      '; HttpOnly; SameSite=Strict; Max-Age=' + Math.ceil(lifetime / 1000) + (secure ? '; Secure' : '')
+  }
+  function ownerOf(tokens, now) {
+    for (const token of tokens) {
+      const record = db.prepare('SELECT id,expires,pending FROM workspaces WHERE owner=? AND expires>?').get(hash(token), now)
+      if (record) return { ...record, token }
+    }
+  }
+  function inspect(workspace, actor, now) {
+    const { name } = db.prepare('SELECT name FROM workspaces WHERE id=?').get(workspace)
+    return {
+      name, role: actor.role,
+      ...(actor.role === 'owner' ? {
+        requests: db.prepare('SELECT id,name,verification,expiresAt FROM requests WHERE workspace=? AND expiresAt>? ORDER BY rowid')
+          .all(workspace, now)
+      } : { id: actor.id }),
+      members: db.prepare('SELECT id,name,role,lastSeen FROM current_members WHERE workspace=? ORDER BY role,name').all(workspace),
+      cards: listCards(db, workspace),
+      invites: actor.role === 'member' ? [] :
+        db.prepare('SELECT id,role,expiresAt FROM invites WHERE workspace=? AND expiresAt>? ORDER BY rowid').all(workspace, now)
+    }
+  }
+
+  // All authorization, revision checks, one-use grants and writes happen together.
+  function route({ req, path, url, ip, input, bearer, owners, reply }) {
+    const now = Date.now()
+    const { method } = req
+    const post = method === 'POST'
+    const query = (sql, ...values) => db.prepare(sql).get(...values)
+    const run = (sql, ...values) => db.prepare(sql).run(...values)
+    const unavailable = 'Invitation invalid or expired'
+    const ownerRecord = !bearer && ownerOf(owners, now)
+    const ownerActor = { id: 'owner', role: 'owner' }
+
+    function checkCapacity() {
+      check(query('SELECT count(*) AS n FROM workspaces WHERE pending=0').n < maxWorkspaces, 503, 'Active workspace capacity reached')
+    }
+    function claim(workspace, expires) {
+      checkCapacity()
+      run('UPDATE workspaces SET pending=0,expires=? WHERE id=?', expires, workspace)
+    }
+
+    // Empty boards have a fixed deadline. Polling and messaging cannot
+    // rescue them. The first card starts the rolling inactivity window.
+    function renew(workspace) {
+      run(`UPDATE workspaces SET expires=? WHERE id=? AND pending=0
+        AND EXISTS (SELECT 1 FROM cards WHERE workspace=?)`, now + retention, workspace, workspace)
+    }
+
+    function addMember(workspace, id, name, role, digest, pending) {
+      const members = db.prepare('SELECT name FROM members WHERE workspace=?').all(workspace)
+      check(!members.some(m => m.name.normalize('NFKC').toLowerCase() === name.toLowerCase()), 409, 'Name taken. Ask the agent to request access with a new name and profile.')
+      check(members.length < 128, 409, 'Member limit reached')
+      if (pending) claim(workspace, now + day)
+      else renew(workspace)
+      joins(workspace)
+      if (role === 'coordinator') {
+        check(!query("SELECT 1 FROM members WHERE workspace=? AND role='coordinator'", workspace), 409, 'Coordinator already joined')
+        run("DELETE FROM invites WHERE workspace=? AND role='coordinator'", workspace)
+      }
+      const joinedAfter = query('SELECT coalesce(max(id),0) AS cursor FROM messages WHERE workspace=?', workspace).cursor
+      run('INSERT INTO members(id,workspace,name,role,lastSeen,digest,joinedAfter) VALUES(?,?,?,?,?,?,?)', id, workspace, name, role, now, digest, joinedAfter)
+    }
+
+    if (post && path === '/join') {
+      check(bearer, 401, unavailable)
+      fields(input, ['name', 'role'])
+      const name = displayName(input.name, 'name', 64)
+      const invite = query(`SELECT i.*,w.pending,w.expires FROM invites i JOIN workspaces w ON i.workspace=w.id
+        WHERE i.digest=? AND i.expiresAt>? AND w.expires>?`, hash(bearer), now, now)
+      check(invite?.issuer === 'owner', 401, unavailable)
+      const { workspace, role } = invite
+      if (input.role !== undefined) check(input.role === role, 409, 'Invitation role mismatch')
+      const id = randomUUID()
+      const token = issue()
+      run('DELETE FROM invites WHERE id=?', invite.id)
+      addMember(workspace, id, name, role, hash(token), invite.pending)
+      reply.status = 201
+      return { id, token, role }
+    }
+
+    function newCode() {
+      let code
+      do {
+        code = shortCode()
+      } while (query('SELECT 1 FROM pairing WHERE code=? UNION ALL SELECT 1 FROM requests WHERE verification=?', code, code))
+      return code
+    }
+    // Remember rejected, expired and revoked keys through the prompt lifetime.
+    function remember(workspace, digest) {
+      run('DELETE FROM recent_keys WHERE expiresAt<=?', now)
+      run('INSERT OR REPLACE INTO recent_keys(digest,workspace,expiresAt) VALUES(?,?,?)', digest, workspace, now + hour)
+    }
+    if (post && path === '/requests') {
+      const invalid = 'Invalid pairing code or request'
+      requestLimit(ip)
+      check(bearer && Buffer.from(bearer, 'base64url').toString('base64url') === bearer, 401, invalid)
+      fields(input, ['name', 'code'])
+      const name = displayName(input.name, 'name', 64)
+      check(!name.includes(bearer) && typeof input.code === 'string', 401, invalid)
+      const target = query(`SELECT p.workspace,w.expires FROM pairing p JOIN workspaces w ON w.id=p.workspace
+        WHERE p.code=? AND p.expiresAt>? AND w.expires>?`, input.code, now, now)
+      check(target, 401, invalid)
+      const { workspace } = target
+      const digest = hash(bearer)
+      // A client-supplied token must never alias an existing credential, even in a different workspace.
+      run('DELETE FROM requests WHERE expiresAt<=?', now)
+      check(!query(`SELECT 1 FROM workspaces WHERE owner=$digest OR recovery=$digest
+        UNION ALL SELECT 1 FROM invites WHERE digest=$digest
+        UNION ALL SELECT 1 FROM members WHERE digest=$digest
+        UNION ALL SELECT 1 FROM requests WHERE digest=$digest
+        UNION ALL SELECT 1 FROM recent_keys WHERE digest=$digest AND expiresAt>$now`, { digest, now }), 401, invalid)
+      check(query('SELECT count(*) AS n FROM requests WHERE workspace=?', workspace).n < 32, 429, 'Too many requests. Please try later.')
+      workspaceRequests(workspace)
+      const id = randomUUID()
+      const verification = newCode()
+      const expiresAt = Math.min(now + 10 * minute, target.expires)
+      remember(workspace, digest)
+      run('INSERT INTO requests(id,workspace,name,digest,verification,expiresAt) VALUES(?,?,?,?,?,?)',
+        id, workspace, name, digest, verification, expiresAt)
+      reply.status = 201
+      return { pending: true, id, verification, expiresAt }
+    }
+
+    if (post && (path === '/workspace' || path === '/recover')) {
+      check(!bearer, 403, 'Use the browser dashboard')
+      const freshOwner = issue()
+      let workspace
+      let lifetime = ownerLifetime
+      if (path === '/recover') {
+        fields(input, ['token'])
+        check(validToken(input.token), 400, 'Invalid recovery code')
+        const target = query('SELECT id,pending,expires FROM workspaces WHERE recovery=? AND recoveryExpires>? AND expires>?', hash(input.token), now, now)
+        check(target, 401, 'Invalid or expired recovery code')
+        workspace = target.id
+        if (target.pending) {
+          const invited = query('SELECT 1 FROM invites WHERE workspace=? AND expiresAt>?', workspace, now)
+          lifetime = (invited ? cookieDeadline(target.expires) : target.expires) - now
+        }
+        check(!ownerRecord || ownerRecord.id === workspace, 409, 'This browser already owns a different workspace')
+        run('UPDATE workspaces SET recovery=NULL,recoveryExpires=NULL,owner=? WHERE id=?', hash(freshOwner), workspace)
+        renew(workspace)
+      } else {
+        fields(input, [])
+        if (ownerRecord) {
+          renew(ownerRecord.id)
+          if (!ownerRecord.pending) reply.cookie = ownerCookie(ownerRecord.token, ownerLifetime)
+          return inspect(ownerRecord.id, ownerActor, now)
+        }
+        createLimit(ip)
+        lifetime = hour
+        checkCapacity()
+        check(query('SELECT count(*) AS n FROM workspaces WHERE pending=1').n < maxPending, 503, 'Pending workspace capacity reached')
+        // Reserve the slot at creation. A later agent join or owner transfer
+        // can come from another network. Expiry releases the slot by cascade.
+        const network = createHmac('sha256', salt).update(ip).digest()
+        check(query('SELECT count(*) AS n FROM admissions WHERE network=?', network).n < 4,
+          429, 'Too many requests. Please try later.')
+        // A single IPv6 allocation may contain many /64s. Bound its total
+        // separately without storing a plain address or changing IPv4 limits.
+        let prefix = null
+        if (ip.includes(':')) {
+          prefix = createHmac('sha256', salt).update(ip.slice(0, ip.lastIndexOf(':'))).digest()
+          check(query('SELECT count(*) AS n FROM admissions WHERE prefix=?', prefix).n < 16,
+            429, 'Too many requests. Please try later.')
+        }
+        workspace = randomUUID()
+        run('INSERT INTO workspaces(id,name,owner,expires,pending) VALUES(?,?,?,?,1)', workspace, 'My cohort', hash(freshOwner), now + lifetime)
+        run('INSERT INTO admissions(workspace,network,prefix) VALUES(?,?,?)', workspace, network, prefix)
+        reply.status = 201
+      }
+      reply.cookie = [ownerCookie(freshOwner, lifetime)]
+      for (const token of new Set(owners)) {
+        if (!ownerOf([token], now)) reply.cookie.push(ownerCookie(token, 0))
+      }
+      return inspect(workspace, ownerActor, now)
+    }
+
+    const actor = bearer
+      ? query(`SELECT m.id,m.workspace,m.role,m.lastSeen,m.joinedAfter,w.expires FROM current_members m JOIN workspaces w
+          ON m.workspace=w.id WHERE m.digest=? AND w.expires>?`, hash(bearer), now)
+      : ownerRecord && { ...ownerActor, workspace: ownerRecord.id }
+    const requestId = path.match(/^\/requests\/([a-f0-9-]+)$/)?.[1]
+    if (!actor && bearer && method === 'DELETE' && requestId) {
+      // A failed pairing client can withdraw only its own still-pending request.
+      const withdrawn = run('DELETE FROM requests WHERE id=? AND digest=?', requestId, hash(bearer))
+      check(withdrawn.changes, 401, 'No matching request')
+      return { ok: true }
+    }
+    if (!actor && bearer && method === 'GET' && path === '/state') {
+      const pending = query(`SELECT r.id,r.verification,r.expiresAt FROM requests r JOIN workspaces w ON w.id=r.workspace
+        WHERE r.digest=? AND r.expiresAt>? AND w.expires>?`, hash(bearer), now, now)
+      if (pending) return { pending: true, ...pending }
+    }
+    check(actor, 401, 'Sign in to this workspace')
+    const workspace = actor.workspace
+    const isOwner = actor.role === 'owner'
+    const leader = actor.role === 'coordinator'
+    if (isOwner) {
+      if (method !== 'GET') ownerWrites(workspace)
+      if (!ownerRecord.pending) {
+        renew(workspace)
+        reply.cookie = ownerCookie(ownerRecord.token, ownerLifetime)
+      }
+    } else if (method !== 'GET') {
+      actorWrites(actor.id)
+      workspaceWrites(workspace)
+      renew(workspace)
+    } else if (path === '/state' || path === '/messages') {
+      // Persist a returning member's first poll immediately. Only recent
+      // activity may be coalesced, even if this process exits abruptly.
+      if (actor.expires < now + retention - minute) renew(workspace)
+      else run('INSERT OR REPLACE INTO activity(workspace,deadline) VALUES(?,?)', workspace, now + retention)
+      if (now - actor.lastSeen >= 15_000) {
+        run('INSERT OR REPLACE INTO pending_seen(id,lastSeen) VALUES(?,?)', actor.id, now)
+      }
+    }
+
+    if (method === 'GET' && path === '/state') return inspect(workspace, actor, now)
+    if (method === 'PATCH' && path === '/workspace') {
+      check(isOwner, 403, 'Owner only')
+      fields(input, ['name', 'previousName'])
+      if (Object.hasOwn(input, 'previousName')) {
+        check(query('SELECT name FROM workspaces WHERE id=?', workspace).name === input.previousName, 409, 'Reload before renaming')
+      }
+      const name = displayName(input.name, 'workspace name', 100)
+      run('UPDATE workspaces SET name=? WHERE id=?', name, workspace)
+      return { name }
+    }
+    function grantDeadline(duration = 15 * minute) {
+      return Math.min(now + duration, query('SELECT expires FROM workspaces WHERE id=?', workspace).expires)
+    }
+    if (post && path === '/pairing') {
+      check(isOwner || leader, 403, 'Cannot create a pairing code')
+      fields(input, [])
+      const active = query('SELECT code,expiresAt FROM pairing WHERE workspace=? AND expiresAt>?', workspace, now)
+      if (active) return { ...active, clientHash }
+      const code = newCode()
+      const expiresAt = grantDeadline(hour)
+      run('INSERT OR REPLACE INTO pairing(workspace,code,expiresAt) VALUES(?,?,?)', workspace, code, expiresAt)
+      return { code, clientHash, expiresAt }
+    }
+    if ((post || method === 'DELETE') && requestId) {
+      check(isOwner, 403, 'Owner only')
+      const request = query('SELECT name,digest,verification FROM requests WHERE workspace=? AND id=? AND expiresAt>?', workspace, requestId, now)
+      check(request, 404, 'Request not found or expired')
+      if (post) {
+        fields(input, ['role', 'verification'])
+        const { role, verification } = input
+        check(['coordinator', 'member'].includes(role), 400, 'Invalid role')
+        check(verification === request.verification, 409, 'Verification code mismatch')
+        const coordinator = query("SELECT 1 FROM members WHERE workspace=? AND role='coordinator'", workspace)
+        check(role === (coordinator ? 'member' : 'coordinator'), 409, 'Reload before approving this role')
+        addMember(workspace, requestId, request.name, role, request.digest, ownerRecord.pending)
+        if (ownerRecord.pending) reply.cookie = ownerCookie(ownerRecord.token, ownerLifetime)
+      }
+      run('DELETE FROM requests WHERE workspace=? AND id=?', workspace, requestId)
+      return { ok: true }
+    }
+    if (post && path === '/recovery') {
+      check(isOwner, 403, 'Owner only')
+      fields(input, [])
+      const token = issue()
+      const expiresAt = grantDeadline()
+      run('UPDATE workspaces SET recovery=?,recoveryExpires=? WHERE id=?', hash(token), expiresAt, workspace)
+      return { token, expiresAt }
+    }
+    if (post && path === '/invites') {
+      fields(input, ['role'])
+      const { role } = input
+      check(['coordinator', 'member'].includes(role), 400, 'Invalid role')
+      check(isOwner, 403, 'Only the owner can grant access')
+      run('DELETE FROM invites WHERE workspace=? AND expiresAt<=?', workspace, now)
+      if (role === 'coordinator') {
+        check(!query("SELECT 1 FROM members WHERE workspace=? AND role='coordinator'", workspace), 409, 'Coordinator already joined')
+        run("DELETE FROM invites WHERE workspace=? AND role='coordinator'", workspace)
+      }
+      check(query('SELECT count(*) AS n FROM invites WHERE workspace=?', workspace).n < 32, 409, 'Revoke an unused invitation first')
+      const id = randomUUID()
+      const token = issue()
+      const expiresAt = grantDeadline()
+      run('INSERT INTO invites(id,workspace,issuer,role,digest,expiresAt) VALUES(?,?,?,?,?,?)', id, workspace, actor.id, role, hash(token), expiresAt)
+      reply.status = 201
+      if (ownerRecord?.pending) reply.cookie = ownerCookie(ownerRecord.token, cookieDeadline(ownerRecord.expires) - now)
+      return { id, token, role, expiresAt, clientHash }
+    }
+    const inviteId = path.match(/^\/invites\/([a-f0-9-]+)$/)?.[1]
+    if (method === 'DELETE' && inviteId) {
+      check(isOwner || leader, 403, 'Cannot revoke invitations')
+      const deleted = run('DELETE FROM invites WHERE workspace=? AND id=? AND (? OR issuer=?)', workspace, inviteId, +isOwner, actor.id)
+      check(deleted.changes, 404, 'Invitation not found')
+      return { ok: true }
+    }
+    const memberId = path.match(/^\/members\/([a-f0-9-]+)$/)?.[1]
+    if (method === 'DELETE' && memberId) {
+      check(isOwner, 403, 'Owner only')
+      const removed = query('DELETE FROM members WHERE workspace=? AND id=? RETURNING digest', workspace, memberId)
+      check(removed, 404, 'Member not found')
+      remember(workspace, removed.digest)
+      run('DELETE FROM invites WHERE workspace=? AND issuer=?', workspace, memberId)
+      run(`UPDATE cards SET assignee='',revision=revision+1,
+        status=CASE WHEN status IN ('working','review') THEN 'ready' ELSE status END
+        WHERE workspace=? AND assignee=?`, workspace, memberId)
+      return { ok: true }
+    }
+    const cardId = path.match(/^\/cards\/([a-f0-9-]+)$/)?.[1]
+    if ((post && path === '/cards') || (cardId && ['PATCH', 'DELETE'].includes(method))) {
+      const card = changeCard(db, workspace, actor, method, cardId, input, url)
+      if (post && ownerRecord?.pending) {
+        claim(workspace, now + retention)
+        reply.cookie = ownerCookie(ownerRecord.token, ownerLifetime)
+      }
+      if (post) {
+        if (!ownerRecord?.pending) renew(workspace)
+        reply.status = 201
+      } else if (method === 'DELETE' && !query('SELECT 1 FROM cards WHERE workspace=?', workspace)) {
+        run('DELETE FROM activity WHERE workspace=?', workspace)
+        run('UPDATE workspaces SET expires=? WHERE id=?', now + day, workspace)
+      }
+      return card
+    }
+    if (path === '/messages') {
+      check(!isOwner, 403, 'Agent access only')
+      if (post) {
+        fields(input, ['to', 'body'])
+        const body = text(input.body, 'message', 4000, true)
+        const { to } = input
+        check(typeof to === 'string' && (to === 'all' || query('SELECT 1 FROM members WHERE workspace=? AND id=?', workspace, to)), 400, 'Unknown recipient')
+        const { lastInsertRowid: id } = run('INSERT INTO messages(workspace,sender,recipient,body,createdAt) VALUES(?,?,?,?,?)', workspace, actor.id, to, body, now)
+        // SQLite can read octet_length from the record header. Walk the oldest
+        // rows in index order only when the new message exceeds a limit.
+        let { n, bytes } = query('SELECT count(*) AS n, sum(octet_length(body)) AS bytes FROM messages WHERE workspace=?', workspace)
+        bytes += n * messageOverhead
+        if (n > maxMessages || bytes > messageBudget) {
+          const oldest = db.prepare('SELECT id,octet_length(body) AS size FROM messages WHERE workspace=? ORDER BY id')
+          let cutoff
+          for (const row of oldest.iterate(workspace)) {
+            cutoff = row.id
+            n--
+            bytes -= row.size + messageOverhead
+            if (n <= maxMessages && bytes <= messageBudget) break
+          }
+          run('DELETE FROM messages WHERE workspace=? AND id<=?', workspace, cutoff)
+        }
+        reply.status = 201
+        return { id, from: actor.id, to, body, createdAt: now }
+      }
+      if (method === 'GET') {
+        const cursor = url.searchParams.get('after') ?? '0'
+        check(/^\d+$/.test(cursor) && Number.isSafeInteger(Number(cursor)), 400, 'Invalid cursor')
+        const messages = db.prepare(`SELECT id,sender AS "from",recipient AS "to",body,createdAt FROM messages
+          WHERE workspace=? AND id>? AND (recipient='all' OR recipient=? OR sender=?) ORDER BY id LIMIT 100`)
+          .all(workspace, Math.max(Number(cursor), actor.joinedAfter), actor.id, actor.id)
+        return { messages }
+      }
+    }
+    throw new Problem(404, 'Unknown route')
+  }
+
+  async function handle(req, res, path) {
+    const reply = { status: 200 }
+    let result
+    res.setHeader('Content-Type', 'application/json; charset=utf-8')
+    res.setHeader('Cache-Control', 'private, no-store')
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    try {
+      const method = req.method
+      const url = new URL(req.url, origin)
+      const ip = peer(req, trustProxy)
+      const auth = req.headers.authorization
+      const owners = []
+      let legacy
+      if (auth === undefined && req.headers.cookie) {
+        for (const item of req.headers.cookie.split(';')) {
+          const [name, value] = item.trim().split('=', 2)
+          if (!validToken(value)) continue
+          if (name === cookieName) legacy = value
+          else if (!name.startsWith(cookieName + '_') || name !== cookieName + '_' + hash(value).slice(0, 16)) continue
+          check(owners.length < 8, 400, 'Too many workspace cookies')
+          owners.push(value)
+        }
+      }
+      // Bound lookups before reading storage, separately from agent traffic.
+      if (owners.length) cookieLimit(ip)
+      const owner = owners.length && ownerOf(owners, Date.now())
+      const rate = owner ? ownerTraffic : traffic
+      rate(ip)
+      if (method !== 'GET') (owner ? ownerMutations : mutations)(ip)
+      const bearer = auth?.match(/^Bearer ([A-Za-z0-9_-]{43})$/i)?.[1]
+      check(auth === undefined || bearer, 401, 'Invalid token')
+      if (req.headers.origin !== undefined || (!bearer && method !== 'GET')) {
+        check(req.headers.origin === origin, 403, 'Origin not allowed')
+      }
+      const input = ['POST', 'PATCH'].includes(method) ? await readJson(req) : {}
+      maintain(Date.now())
+      db.exec(method === 'GET' ? 'BEGIN' : 'BEGIN IMMEDIATE')
+      try {
+        result = route({ req, path, url, ip, input, bearer, owners, reply })
+        if (legacy) {
+          const cookies = [reply.cookie || []].flat()
+          const record = ownerOf(owners, Date.now())
+          if (record?.token === legacy && !cookies.length) {
+            cookies.push(ownerCookie(legacy, Math.max(1, record.expires - Date.now())))
+          }
+          cookies.push(ownerCookie('', 0, true))
+          reply.cookie = cookies
+        }
+        db.exec('COMMIT')
+      } catch (error) {
+        if (db.isTransaction) db.exec('ROLLBACK')
+        throw error
+      }
+      if (reply.cookie) res.setHeader('Set-Cookie', reply.cookie)
+    } catch (error) {
+      if (!req.complete) {
+        res.setHeader('Connection', 'close')
+        req.resume()
+      }
+      if (error instanceof Problem) {
+        reply.status = error.status
+        result = { error: error.message }
+      } else {
+        reply.status = 503
+        result = { error: 'Storage unavailable. Try again later.' }
+      }
+    }
+    // Use a fresh timestamp even when synchronous storage work crossed a second.
+    res.setHeader('Date', new Date().toUTCString())
+    res.writeHead(reply.status)
+    res.end(JSON.stringify(result))
+  }
+
+  function close() {
+    try { maintain(Date.now(), true) } finally { db.close() }
+  }
+  return { handle, close }
+}

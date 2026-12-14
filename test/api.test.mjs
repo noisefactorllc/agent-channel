@@ -1,0 +1,1076 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { createHash, randomBytes } from 'node:crypto'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
+import { createApi } from '../api.mjs'
+
+const clientHash = 'a'.repeat(64)
+const fresh = () => randomBytes(32).toString('base64url')
+const shortCode = /^[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}$/
+
+async function setup(t, { secure = false, trustProxy = false } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'channel-api-'))
+  const dbPath = join(dir, 'store.db')
+  const basePath = '/elves'
+  const prefix = basePath + '/api'
+  let api
+  const server = createServer((req, res) => {
+    const path = new URL(req.url, 'http://localhost').pathname.slice(prefix.length)
+    return api.handle(req, res, path)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const local = 'http://127.0.0.1:' + server.address().port
+  const origin = secure ? 'https://channel.example' : local
+  function reopen() {
+    api?.close()
+    api = createApi({ dbPath, origin, basePath, trustProxy, clientHash })
+  }
+  reopen()
+  t.after(async () => {
+    server.close()
+    server.closeAllConnections()
+    await once(server, 'close')
+    api.close()
+    rmSync(dir, { recursive: true })
+  })
+  async function send(method, path, { body, cookie, token, headers = {}, raw } = {}) {
+    const requestHeaders = { ...headers }
+    if (token) requestHeaders.authorization = 'Bearer ' + token
+    if (cookie) requestHeaders.cookie = cookie
+    if (body !== undefined) requestHeaders['content-type'] = 'application/json'
+    if (!token && method !== 'GET' && !Object.hasOwn(headers, 'origin')) requestHeaders.origin = origin
+    if (!requestHeaders.origin) delete requestHeaders.origin
+    const r = await fetch(local + prefix + path, {
+      method, headers: requestHeaders, body: body !== undefined ? JSON.stringify(body) : raw
+    })
+    assert.match(r.headers.get('cache-control'), /no-store/)
+    const data = await r.json()
+    const setCookie = r.headers.get('set-cookie')
+    return { status: r.status, data, setCookie, cookie: setCookie?.split(';')[0] }
+  }
+  async function workspace() {
+    const r = await send('POST', '/workspace', { body: {} })
+    assert.equal(r.status, 201)
+    assert.equal(r.data.role, 'owner')
+    return r.cookie
+  }
+  async function invite(cookie, role = 'member') {
+    const r = await send('POST', '/invites', { body: { role }, cookie })
+    assert.equal(r.status, 201)
+    return r.data
+  }
+  async function enroll(cookie, name, role = 'member') {
+    const { token } = await invite(cookie, role)
+    const r = await send('POST', '/join', { body: { name, role }, token })
+    assert.equal(r.status, 201)
+    assert.equal(r.data.role, role)
+    return r.data
+  }
+  async function pairing(cookie) {
+    const r = await send('POST', '/pairing', { cookie, body: {} })
+    assert.equal(r.status, 200)
+    assert.match(r.data.code, shortCode)
+    assert.equal(r.data.clientHash, clientHash)
+    return r.data
+  }
+  async function request(code, name, token = fresh()) {
+    const r = await send('POST', '/requests', { token, body: { code, name } })
+    assert.equal(r.status, 201)
+    assert.equal(r.setCookie, null)
+    assert.match(r.data.verification, shortCode)
+    assert.notEqual(r.data.verification, code)
+    assert.match(r.data.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    const { id, verification, expiresAt } = r.data
+    assert.deepEqual(r.data, { pending: true, id, verification, expiresAt })
+    return { token, pending: r.data, row: { id, verification, expiresAt, name } }
+  }
+  const approve = (cookie, { id, verification }, role) =>
+    send('POST', '/requests/' + id, { cookie, body: { role, verification } })
+  return { send, workspace, invite, enroll, reopen, dbPath, pairing, request, approve, handle: (...args) => api.handle(...args) }
+}
+
+test('workspace creation is explicit, idempotent, private and guarded by origin', async t => {
+  const { send, reopen } = await setup(t, { secure: true })
+  assert.equal((await send('GET', '/state')).status, 401)
+  assert.equal((await send('GET', '/workspace')).status, 401)
+  for (const origin of ['null', undefined, 'https://other.example']) {
+    assert.equal((await send('POST', '/workspace', { body: {}, headers: { origin } })).status, 403)
+  }
+  const { cookie, setCookie, status } = await send('POST', '/workspace', { body: {} })
+  assert.equal(status, 201)
+  for (const part of ['HttpOnly', 'SameSite=Strict', 'Secure', 'Path=/elves']) assert.ok(setCookie.split('; ').includes(part))
+  assert.equal((await send('PATCH', '/workspace', { cookie, body: { name: 'My project' } })).status, 200)
+  assert.equal((await send('PATCH', '/workspace', { cookie, body: { name: 'Oops' }, headers: { origin: null } })).status, 403)
+  const second = await send('POST', '/workspace', { cookie, body: {} })
+  assert.equal(second.status, 200)
+  assert.equal(second.setCookie, null)
+  reopen()
+  const persisted = await send('GET', '/state', { cookie })
+  assert.equal(persisted.data.name, 'My project')
+  assert.deepEqual(persisted.data, second.data)
+  assert.equal((await send('GET', '/state', { cookie, token: 'invalid' })).status, 401)
+  assert.equal((await send('GET', '/state', { cookie, headers: { origin: 'https://elsewhere.example' } })).status, 403)
+})
+
+test('invites are role-bound, single use under contention, expiring, and hashed at rest', async t => {
+  const { send, workspace, invite, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const previous = await invite(cookie, 'coordinator')
+  const current = await invite(cookie, 'coordinator')
+  const redeem = (token, role) => send('POST', '/join', { token, body: { name: 'Chair', role } })
+  assert.equal((await redeem(previous.token)).status, 401)
+  assert.equal((await redeem(current.token, 'member')).status, 409)
+  const attempts = await Promise.all([redeem(current.token), redeem(current.token)])
+  assert.deepEqual(attempts.map(r => r.status).sort(), [201, 401])
+  const { token } = attempts.find(r => r.status === 201).data
+  assert.equal((await send('POST', '/invites', { cookie, body: { role: 'coordinator' } })).status, 409)
+  const pending = await invite(cookie)
+  const state = await send('GET', '/state', { token })
+  assert.equal(state.data.members.length, 1)
+  assert.equal(state.data.invites.length, 1)
+  const db = new DatabaseSync(dbPath)
+  try {
+    for (const table of ['invites', 'members', 'workspaces']) {
+      const stored = JSON.stringify(db.prepare('SELECT * FROM ' + table).all())
+      for (const secret of [cookie.split('=')[1], pending.token, token]) {
+        assert.ok(!stored.includes(secret))
+        assert.ok(!JSON.stringify(state.data).includes(secret))
+      }
+    }
+    db.prepare('UPDATE invites SET expiresAt=?').run(Date.now() - 1)
+  } finally { db.close() }
+  assert.equal((await redeem(pending.token)).status, 401)
+  assert.deepEqual((await send('GET', '/state', { cookie })).data.invites, [])
+})
+
+test('separate cohorts cannot see or change each other’s cards, invitations or members', async t => {
+  const { send, workspace, invite, enroll } = await setup(t)
+  const a = await workspace()
+  const b = await workspace()
+  const member = await enroll(a, 'Reader')
+  const alien = await enroll(b, 'Reader')
+  const pending = await invite(a)
+  const card = (await send('POST', '/cards', { cookie: a, body: { title: 'Plan', assignee: member.id } })).data
+  const scope = (await send('GET', '/state', { cookie: b })).data
+  assert.deepEqual(scope.cards, [])
+  assert.deepEqual(scope.invites, [])
+  assert.deepEqual(scope.members.map(m => m.id), [alien.id])
+  for (const path of ['/cards/' + card.id + '?revision=1', '/members/' + member.id, '/invites/' + pending.id]) {
+    assert.equal((await send('DELETE', path, { cookie: b })).status, 404)
+  }
+  for (const bad of [{ assignee: member.id }, { dependsOn: [card.id] }]) {
+    assert.equal((await send('POST', '/cards', { cookie: b, body: { title: 'Invalid', ...bad } })).status, 400)
+  }
+  assert.equal((await send('DELETE', '/invites/' + pending.id, { cookie: a })).status, 200)
+  assert.equal((await send('POST', '/join', { token: pending.token, body: { name: 'Late' } })).status, 401)
+  assert.equal((await send('DELETE', '/members/' + member.id, { cookie: a })).status, 200)
+  assert.equal((await send('GET', '/state', { token: member.token })).status, 401)
+  const [unassigned] = (await send('GET', '/state', { cookie: a })).data.cards
+  assert.equal(unassigned.assignee, '')
+  assert.equal(unassigned.revision, 2)
+})
+
+test('coordinator can share a prompt but only the owner can grant membership', async t => {
+  const { send, workspace, enroll, invite, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const { id, token } = await enroll(cookie, 'Lead', 'coordinator')
+  assert.equal((await send('POST', '/invites', { token, body: { role: 'coordinator' } })).status, 403)
+  assert.equal((await send('POST', '/invites', { token, body: { role: 'member' } })).status, 403)
+  assert.equal((await send('POST', '/pairing', { token, body: {} })).status, 200)
+  // Outstanding grants from coordinators on older installations must also fail.
+  const pending = await invite(cookie)
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.prepare('UPDATE invites SET issuer=? WHERE id=?').run(id, pending.id)
+  } finally { db.close() }
+  assert.equal((await send('POST', '/join', { token: pending.token, body: { name: 'Late' } })).status, 401)
+  assert.equal((await send('POST', '/recovery', { token, body: {} })).status, 403)
+  assert.equal((await send('DELETE', '/members/' + id, { cookie })).status, 200)
+  assert.equal((await send('POST', '/join', { token: pending.token, body: { name: 'Late' } })).status, 401)
+  assert.deepEqual((await send('GET', '/state', { cookie })).data.invites, [])
+  const next = await enroll(cookie, 'Lead', 'coordinator')
+  assert.notEqual(next.id, id)
+  assert.equal((await send('GET', '/state', { token })).status, 401)
+})
+
+test('agent messages respect direct recipients, cohort, cursor and access role', async t => {
+  const { send, workspace, enroll, reopen } = await setup(t)
+  const cookie = await workspace()
+  const writer = await enroll(cookie, 'Sender')
+  const reader = await enroll(cookie, 'Reader')
+  const other = await enroll(cookie, 'Other')
+  const alien = await enroll(await workspace(), 'Other')
+  const post = (to, body) => send('POST', '/messages', { token: writer.token, body: { to, body } })
+  assert.equal((await post(alien.id, 'Outside')).status, 400)
+  assert.equal((await post('all', '   ')).status, 400)
+  assert.equal((await post('all', 'x'.repeat(4001))).status, 400)
+  const direct = (await post(reader.id, 'Review this')).data
+  const broadcast = (await post('all', 'Finished')).data
+  assert.equal(direct.from, writer.id)
+  assert.ok(Number.isSafeInteger(direct.id))
+  reopen()
+  const messages = async (agent, cursor = 0) => (await send('GET', '/messages?after=' + cursor, { token: agent.token })).data.messages
+  assert.deepEqual(await messages(writer), [direct, broadcast])
+  assert.deepEqual(await messages(reader), [direct, broadcast])
+  assert.deepEqual(await messages(reader, direct.id), [broadcast])
+  assert.deepEqual(await messages(other), [broadcast])
+  assert.deepEqual(await messages(alien), [])
+  assert.equal((await send('GET', '/messages', { cookie })).status, 403)
+  assert.equal((await send('GET', '/messages?after=-1', { token: writer.token })).status, 400)
+  assert.equal((await send('POST', '/invites', { token: reader.token, body: { role: 'member' } })).status, 403)
+})
+
+test('assignments, dependency order, cycles, conflicts and stale evidence', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const { token } = await enroll(cookie, 'Planner', 'coordinator')
+  const owner = await enroll(cookie, 'Builder')
+  const other = await enroll(cookie, 'Reviewer')
+  const create = async body => (await send('POST', '/cards', { token, body })).data
+  const update = (card, body, caller = token) => send('PATCH', '/cards/' + card.id, {
+    token: caller, body: { revision: card.revision, ...body }
+  })
+  const first = await create({ title: 'Base' })
+  const second = await create({ title: 'Product', dependsOn: [first.id], assignee: owner.id })
+  const third = await create({ title: 'Documentation', dependsOn: [second.id] })
+  assert.equal(first.revision, 1)
+  assert.equal((await update(first, { dependsOn: [third.id] })).status, 409)
+  assert.equal((await update(second, { status: 'working' })).status, 409)
+  assert.equal((await update(second, { status: 'done' }, owner.token)).status, 409)
+  assert.equal((await update(second, { status: 'working' }, other.token)).status, 403)
+  assert.equal((await update(second, { assignee: other.id }, owner.token)).status, 400)
+  assert.equal((await send('POST', '/cards', { token: owner.token, body: { title: 'Extra' } })).status, 403)
+  assert.equal((await send('DELETE', '/cards/' + second.id + '?revision=1', { token: owner.token })).status, 403)
+  assert.equal((await send('DELETE', '/cards/' + first.id + '?revision=1', { token })).status, 409)
+  assert.equal((await update(first, { status: 'invalid' })).status, 400)
+  assert.equal((await update(first, { commit: 'not a commit' })).status, 400)
+  const done = (await update(first, { status: 'done' })).data
+  const races = await Promise.all(['working', 'review'].map(status => update(second, { status }, owner.token)))
+  assert.deepEqual(races.map(r => r.status).sort(), [200, 409])
+  const fresh = races.find(r => r.status === 200).data
+  assert.equal(fresh.revision, 2)
+  assert.equal((await update(done, { status: 'ready' })).status, 409)
+  const reviewed = (await update(fresh, { status: 'review', commit: 'ab12cde', evidence: 'Checks passed' }, owner.token)).data
+  assert.equal(reviewed.evidence, 'Checks passed')
+  assert.equal((await update(reviewed, { commit: 'ff0bf83' })).data.evidence, '')
+  assert.equal((await send('DELETE', '/cards/' + third.id + '?revision=2', { cookie })).status, 409)
+  assert.equal((await send('DELETE', '/cards/' + third.id + '?revision=1', { cookie })).status, 200)
+})
+
+test('owner transfer rotates access, blocks overwrite and consumes a grant once', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const foreign = await workspace()
+  const lead = await enroll(cookie, 'Lead', 'coordinator')
+  const transfer = async () => (await send('POST', '/recovery', { cookie, body: {} })).data.token
+  const redeem = (token, cookie) => send('POST', '/recover', { cookie, body: { token } })
+  const previous = await transfer()
+  const current = await transfer()
+  assert.equal((await redeem(previous)).status, 401)
+  assert.equal((await redeem(current, foreign)).status, 409)
+  const migrated = await redeem(current)
+  assert.equal(migrated.status, 200)
+  assert.equal(migrated.data.role, 'owner')
+  assert.equal(migrated.data.members[0].id, lead.id)
+  assert.equal((await send('GET', '/state', { cookie })).status, 401)
+  assert.equal((await send('GET', '/state', { cookie: migrated.cookie })).status, 200)
+  assert.equal((await send('GET', '/state', { cookie: foreign })).status, 200)
+  assert.equal((await redeem(current)).status, 401)
+})
+
+test('payload bounds and per-peer limits, with and without a proxy', async t => {
+  for (const trustProxy of [false, true]) {
+    const { send } = await setup(t, { trustProxy })
+    const create = header => send('POST', '/workspace', { body: {}, headers: { 'x-forwarded-for': header } })
+    assert.equal((await send('POST', '/workspace', { raw: '{}' })).status, 415)
+    assert.equal((await send('POST', '/workspace', { body: [] })).status, 400)
+    assert.equal((await send('POST', '/workspace', { body: { name: 'x'.repeat(50000) } })).status, 413)
+    assert.equal((await send('POST', '/workspace', { raw: '{', headers: { 'content-type': 'application/json' } })).status, 400)
+    for (let i = 1; i <= 4; i++) {
+      assert.equal((await create('192.0.2.' + i + ', 2001:db8::' + i)).status, 201)
+    }
+    assert.equal((await create('192.0.2.87, 2001:db8::99')).status, 429)
+    assert.equal((await create('192.0.2.88')).status, trustProxy ? 201 : 429)
+  }
+})
+
+test('peer churn leaves owner and member access available and preserves actor limits', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const { handle, send, workspace, enroll } = await setup(t, { trustProxy: true })
+  const cookie = await workspace()
+  const writer = await enroll(cookie, 'Writer')
+  const reader = await enroll(cookie, 'Reader')
+  const write = (token, ip) => send('POST', '/messages', {
+    token, headers: { 'x-forwarded-for': ip }, body: { to: 'all', body: 'Update' }
+  })
+  for (let i = 0; i < 90; i++) assert.equal((await write(writer.token, '192.0.2.1')).status, 201)
+
+  // Exercise the same handler without opening a socket for each simulated peer.
+  const headers = { cookie: 'channel_owner=' + fresh() }
+  const req = { method: 'DELETE', url: '/state', complete: true, headers }
+  const res = { setHeader() {}, writeHead(status) { assert.equal(status, 403) }, end() {} }
+  for (let i = 0; i < 33_000; i++) {
+    headers['x-forwarded-for'] = '198.18.' + (i >> 8) + '.' + (i & 255)
+    await handle(req, res, '/state')
+  }
+  assert.equal((await send('GET', '/state', { cookie, headers: { 'x-forwarded-for': '192.0.2.2' } })).status, 200)
+  assert.equal((await write(reader.token, '192.0.2.3')).status, 201)
+  assert.equal((await write(writer.token, '192.0.2.4')).status, 429)
+  t.mock.timers.tick(60_000)
+  assert.equal((await write(writer.token, '192.0.2.4')).status, 201)
+})
+
+test('the API connection uses WAL with normal synchronization', async t => {
+  const exec = t.mock.method(DatabaseSync.prototype, 'exec')
+  await setup(t)
+  const db = exec.mock.calls[0].this
+  assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode, 'wal')
+  assert.equal(db.prepare('PRAGMA synchronous').get().synchronous, 1)
+})
+
+test('polls keep the displayed check-in cadence while batching persisted updates', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const { send, workspace, enroll, dbPath, reopen } = await setup(t)
+  const cookie = await workspace()
+  const a = await enroll(cookie, 'A')
+  const b = await enroll(cookie, 'B')
+  const db = new DatabaseSync(dbPath)
+  const stored = () => db.prepare('SELECT lastSeen FROM members ORDER BY name').all().map(m => m.lastSeen)
+  const seen = async auth => (await send('GET', '/state', auth)).data.members.map(m => m.lastSeen)
+  try {
+    const joined = now
+    now += 15_000
+    const first = now
+    assert.deepEqual(await seen(a), [first, joined])
+    assert.equal((await send('GET', '/messages?after=bad', b)).status, 400)
+    assert.deepEqual(await seen({ cookie }), [first, joined])
+    assert.equal((await send('GET', '/messages', b)).status, 200)
+    assert.deepEqual(stored(), [joined, joined])
+    now += 14_999
+    assert.deepEqual(await seen(a), [first, first])
+    now++
+    assert.deepEqual(await seen(a), [now, first])
+    const latest = now
+    now += 60_000
+    assert.deepEqual(await seen({ cookie }), [latest, first])
+    assert.deepEqual(stored(), [latest, first])
+    assert.equal((await send('GET', '/messages', b)).status, 200)
+    assert.deepEqual(stored(), [latest, first])
+    reopen()
+    assert.deepEqual(stored(), [latest, now])
+    assert.deepEqual(await seen({ cookie }), [latest, now])
+  } finally { db.close() }
+})
+
+test('pruning starts above the exact byte budget and only removes the necessary oldest messages', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const { token } = await enroll(await workspace(), 'Writer')
+  const post = async body => assert.equal((await send('POST', '/messages', { token, body: { to: 'all', body } })).status, 201)
+  const prepare = t.mock.method(DatabaseSync.prototype, 'prepare')
+  const deletes = () => prepare.mock.calls.filter(call => /DELETE FROM messages/i.test(call.arguments[0])).length
+  const oldest = ['a', 'bb', 'ccc']
+  const tail = [...Array(42).fill('界'.repeat(4000)), '界'.repeat(3326)]
+  const all = [...oldest, ...tail]
+  assert.equal(all.reduce((n, body) => n + 224 + Buffer.byteLength(body), 0), 512 * 1024)
+  for (const body of all) await post(body)
+  assert.equal(deletes(), 0)
+  const replacement = 'z'.repeat(454)
+  await post(replacement)
+  assert.equal(deletes(), 1)
+  const { messages } = (await send('GET', '/messages', { token })).data
+  assert.deepEqual(messages.map(m => m.body), [...tail, replacement])
+})
+
+test('message retention discards only the oldest records for that cohort', async t => {
+  const { send, workspace, enroll, dbPath } = await setup(t)
+  const one = await enroll(await workspace(), 'One')
+  const other = await enroll(await workspace(), 'Other')
+  const post = token => send('POST', '/messages', { token, body: { to: 'all', body: 'Hello' } })
+  const unrelated = (await post(other.token)).data
+  const db = new DatabaseSync(dbPath)
+  try {
+    const { workspace: team } = db.prepare('SELECT workspace FROM members WHERE id=?').get(one.id)
+    db.prepare(`WITH RECURSIVE seq(idx) AS (
+      SELECT 1 UNION ALL SELECT idx+1 FROM seq WHERE idx<2000
+    ) INSERT INTO messages(workspace,sender,recipient,body,createdAt)
+      SELECT ?,?, 'all', 'Message ' || idx, ? FROM seq`).run(team, one.id, Date.now())
+    assert.equal((await post(one.token)).status, 201)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM messages WHERE workspace=?').get(team).n, 2000)
+  } finally { db.close() }
+  const page = (await send('GET', '/messages', { token: one.token })).data.messages
+  assert.equal(page.length, 100)
+  assert.equal(page[0].body, 'Message 2')
+  assert.deepEqual((await send('GET', '/messages', { token: other.token })).data.messages, [unrelated])
+})
+
+test('owner activity renews the workspace, expiry blocks every grant and a new claim cascades cleanup', async t => {
+  const { send, workspace, enroll, invite, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const { token } = await enroll(cookie, 'Editor')
+  const grant = await invite(cookie)
+  const transfer = await send('POST', '/recovery', { cookie, body: {} })
+  await send('POST', '/messages', { token, body: { to: 'all', body: 'A message' } })
+  await send('POST', '/cards', { cookie, body: { title: 'A card' } })
+  const db = new DatabaseSync(dbPath)
+  try {
+    const expiry = db.prepare('UPDATE workspaces SET expires=?')
+    expiry.run(Date.now() + 10_000)
+    const refreshed = await send('GET', '/state', { cookie })
+    assert.match(refreshed.setCookie, /Max-Age=31536000/)
+    assert.equal(refreshed.cookie, cookie)
+    assert.ok(db.prepare('SELECT expires FROM workspaces').get().expires > Date.now() + 2_591_999_000)
+    expiry.run(Date.now() - 1)
+    assert.equal((await send('GET', '/state', { cookie })).status, 401)
+    assert.equal((await send('GET', '/state', { token })).status, 401)
+    assert.equal((await send('POST', '/messages', { token, body: { to: 'all', body: 'Denied' } })).status, 401)
+    assert.equal((await send('POST', '/join', { token: grant.token, body: { name: 'Late' } })).status, 401)
+    assert.equal((await send('POST', '/recover', { body: { token: transfer.data.token } })).status, 401)
+    db.exec(`WITH RECURSIVE slots(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM slots WHERE i<4096)
+      INSERT INTO workspaces(id,name,owner,expires) SELECT i, 'Expired', i, 1 FROM slots`)
+    const replacement = await workspace()
+    assert.equal(db.prepare('SELECT count(*) AS n FROM workspaces').get().n, 1)
+    for (const table of ['cards', 'invites', 'messages', 'members']) {
+      assert.equal(db.prepare('SELECT count(*) AS n FROM ' + table).get().n, 0)
+    }
+    assert.equal((await send('POST', '/cards', { cookie: replacement, body: { title: 'First card' } })).status, 201)
+    db.exec(`WITH RECURSIVE slots(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM slots WHERE i<255)
+      INSERT INTO workspaces(id,name,owner,expires) SELECT i, 'Live', i, 4000000000000 FROM slots`)
+    assert.equal((await send('POST', '/workspace', { body: {} })).status, 503)
+    db.exec("UPDATE workspaces SET expires=0 WHERE id='1'")
+    await workspace()
+    assert.equal(db.prepare('SELECT count(*) AS n FROM workspaces').get().n, 256)
+  } finally { db.close() }
+})
+
+test('rolling cookies cannot displace a newer grant, and concurrent renaming checks the name', async t => {
+  const { send, workspace } = await setup(t)
+  const cookie = await workspace()
+  assert.equal((await send('POST', '/cards', { cookie, body: { title: 'Project' } })).status, 201)
+  const rename = (name, previousName) => send('PATCH', '/workspace', { cookie, body: { name, previousName } })
+  const oldResponse = await rename('First', 'My cohort')
+  assert.equal(oldResponse.status, 200)
+  assert.equal((await rename('Second', 'My cohort')).status, 409)
+  const { token } = (await send('POST', '/recovery', { cookie, body: {} })).data
+  const rotated = await send('POST', '/recover', { body: { token } })
+  assert.notEqual(rotated.cookie.split('=')[0], oldResponse.cookie.split('=')[0])
+  const delayed = oldResponse.cookie + '; ' + rotated.cookie
+  assert.equal((await send('GET', '/state', { cookie: delayed })).data.name, 'First')
+  assert.equal((await send('GET', '/state', { cookie: oldResponse.cookie })).status, 401)
+})
+
+test('canonical names reject invisible characters and mixed-script impersonation', async t => {
+  const { workspace, send, enroll, invite } = await setup(t)
+  const cookie = await workspace()
+  await enroll(cookie, 'Lead', 'coordinator')
+  const { token } = await invite(cookie)
+  const join = name => send('POST', '/join', { token, body: { name } })
+  for (const name of ['Ｌｅａｄ', 'lead']) assert.equal((await join(name)).status, 409)
+  for (const name of ['Lead\u200b', '\u202edaeL', 'Lead\u0085', 'Le\u0430d', '\u200c', 'Le\u034fad']) {
+    assert.equal((await join(name)).status, 400)
+  }
+  assert.equal((await join('設計担当')).status, 201)
+  assert.equal((await send('PATCH', '/workspace', { cookie, body: { name: '\u200b' } })).status, 400)
+})
+
+test('a newly enrolled member can only see broadcasts after enrollment', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const { token } = await enroll(cookie, 'Lead')
+  const post = body => send('POST', '/messages', { token, body: { to: 'all', body } })
+  await post('Earlier')
+  const member = await enroll(cookie, 'New')
+  const visible = (await post('Later')).data
+  const read = await send('GET', '/messages?after=0', { token: member.token })
+  assert.deepEqual(read.data.messages, [visible])
+})
+
+test('agent rate exhaustion preserves owner access and revoked work returns to the backlog', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const agents = []
+  for (let i = 0; i < 4; i++) agents.push(await enroll(cookie, 'Member ' + i))
+  for (const status of ['working', 'review', 'done', 'blocked']) {
+    const result = await send('POST', '/cards', { cookie, body: { title: status, status, assignee: agents[0].id } })
+    assert.equal(result.status, 201)
+  }
+  for (let i = 0; i < 301; i++) {
+    const r = await send('POST', '/messages', { token: agents[i % 4].token, body: { to: 'all', body: 'Update' } })
+    assert.equal(r.status, i < 240 ? 201 : 429)
+  }
+  assert.equal((await send('DELETE', '/members/' + agents[0].id, { cookie })).status, 200)
+  const cards = (await send('GET', '/state', { cookie })).data.cards
+  assert.deepEqual(cards.map(c => c.status), ['ready', 'ready', 'done', 'blocked'])
+  assert.ok(cards.every(c => c.assignee === '' && c.revision === 2))
+})
+
+test('UTF-8 budgets are per workspace, including multibyte message and card fields', async t => {
+  const { send, workspace, enroll } = await setup(t)
+  const cookie = await workspace()
+  const { token } = await enroll(cookie, 'Writer')
+  const full = '界'.repeat(4000)
+  for (let i = 0; i < 50; i++) {
+    const r = await send('POST', '/messages', { token, body: { to: 'all', body: full } })
+    assert.equal(r.status, 201)
+  }
+  const tail = (await send('GET', '/messages', { token })).data.messages
+  assert.equal(tail.length, Math.floor(524288 / (12000 + 224)))
+  const add = owner => send('POST', '/cards', { cookie: owner, body: { title: '界', description: full, evidence: full } })
+  const count = Math.floor(524288 / (24000 + 224 + 5))
+  for (let i = 0; i < count; i++) assert.equal((await add(cookie)).status, 201)
+  assert.equal((await add(cookie)).status, 409)
+  assert.equal((await add(await workspace())).status, 201)
+  const [first] = (await send('GET', '/state', { cookie })).data.cards
+  assert.equal((await send('DELETE', '/cards/' + first.id + '?revision=1', { cookie })).status, 200)
+  assert.equal((await add(cookie)).status, 201)
+})
+
+test('equivalent IPv4 and mapped IPv6 peers share a create allowance', async t => {
+  const { send } = await setup(t, { trustProxy: true })
+  const create = ip => send('POST', '/workspace', { body: {}, headers: { 'x-forwarded-for': ip } })
+  for (let i = 0; i < 4; i++) assert.equal((await create('192.0.2.5')).status, 201)
+  assert.equal((await create('::ffff:192.0.2.5')).status, 429)
+  assert.equal((await create('::ffff:c000:206')).status, 201)
+  assert.equal((await create('::ffff:0:192.0.2.5')).status, 201)
+})
+
+test('allocation follows the creating network across activation from another network and restarts', async t => {
+  const { send, reopen, dbPath } = await setup(t, { trustProxy: true })
+  const open = (ip, cookie) => send('POST', '/workspace', { cookie, headers: { 'x-forwarded-for': ip }, body: {} })
+  const original = '2001:db8:2:3::'
+  let cookie
+  for (let i = 1; i <= 4; i++) {
+    const result = await open(original + i)
+    assert.equal(result.status, 201)
+    cookie = result.cookie
+    assert.equal((await send('POST', '/cards', {
+      cookie, headers: { 'x-forwarded-for': '192.0.2.' + i }, body: { title: 'Plan' }
+    })).status, 201)
+  }
+  reopen()
+  assert.equal((await open(original + '9')).status, 429)
+  assert.equal((await open(original + '9', cookie)).status, 200)
+  assert.equal((await open('2001:db8:2:4::1')).status, 201)
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('UPDATE workspaces SET expires=0 WHERE rowid=(SELECT min(rowid) FROM workspaces)')
+  } finally { db.close() }
+  assert.equal((await open(original + 'a')).status, 201)
+  assert.equal((await open(original + 'b')).status, 429)
+  assert.equal((await send('GET', '/state', { cookie })).data.cards[0].title, 'Plan')
+})
+
+test('cookie lookups are bounded and legacy owners receive scoped replacement cookies', async t => {
+  const { send, workspace } = await setup(t)
+  const scoped = await workspace()
+  const legacy = 'channel_owner=' + scoped.split('=')[1]
+  const check = cookie => send('GET', '/state', { cookie })
+  assert.equal((await check(Array(9).fill(scoped).join('; '))).status, 400)
+  const migrated = await check(legacy)
+  assert.equal(migrated.status, 200)
+  assert.equal(migrated.cookie, scoped)
+  assert.match(migrated.setCookie, /channel_owner=; Path=\/elves.*Max-Age=0/)
+  assert.equal((await check(migrated.cookie)).status, 200)
+  const stale = await send('POST', '/workspace', { body: {}, cookie: 'channel_owner=' + fresh() })
+  assert.equal(stale.status, 201)
+  assert.match(stale.setCookie, /channel_owner=; Path=\/elves.*Max-Age=0/)
+})
+
+test('copying prompts and polling dashboards only consume short-lived pending slots', async t => {
+  const { send, dbPath, workspace } = await setup(t, { trustProxy: true })
+  const db = new DatabaseSync(dbPath)
+  try {
+    const first = Date.now()
+    let cookie
+    for (let i = 0; i < 256; i++) {
+      const headers = { 'x-forwarded-for': '192.0.2.' + (1 + Math.floor(i / 4)) }
+      const dashboard = await send('POST', '/workspace', { body: {}, headers })
+      assert.equal(dashboard.status, 201)
+      assert.match(dashboard.setCookie, /Max-Age=3600/)
+      cookie = dashboard.cookie
+      const copy = await send('POST', '/invites', { cookie, headers, body: { role: 'coordinator' } })
+      assert.equal(copy.status, 201)
+      assert.equal(copy.cookie, cookie)
+      const poll = await send('GET', '/state', { cookie, headers })
+      assert.equal(poll.status, 200)
+      assert.equal(poll.setCookie, null)
+    }
+    const pending = db.prepare('SELECT count(*) AS n, min(expires) AS first, max(expires) AS last FROM workspaces WHERE pending=1').get()
+    assert.equal(pending.n, 256)
+    assert.ok(pending.first >= first + 3600000 && pending.last <= Date.now() + 3600000)
+    await workspace()
+    db.exec(`WITH RECURSIVE slots(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM slots WHERE i<767)
+      INSERT INTO workspaces(id,name,owner,expires,pending) SELECT i, 'Pending', i, 4000000000000, 1 FROM slots`)
+    const full = await send('POST', '/workspace', { body: {} })
+    assert.equal(full.status, 503)
+    assert.match(full.data.error, /Pending/)
+    db.exec('UPDATE workspaces SET expires=0 WHERE pending=1')
+    const fresh = await send('POST', '/workspace', { cookie, body: {} })
+    assert.equal(fresh.status, 201)
+    assert.ok(fresh.setCookie.includes(cookie.split('=')[0] + '=;'))
+    assert.match(fresh.setCookie, /Max-Age=0/)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM invites').get().n, 0)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM workspaces').get().n, 1)
+  } finally { db.close() }
+})
+
+test('polls, rename and owner transfer preserve the claim deadline and late grants cannot outlive it', async t => {
+  const { send, workspace, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const db = new DatabaseSync(dbPath)
+  try {
+    const deadline = Date.now() + 60_000
+    db.prepare('UPDATE workspaces SET expires=?').run(deadline)
+    const rename = await send('PATCH', '/workspace', { cookie, body: { name: 'Starter' } })
+    assert.equal(rename.status, 200)
+    assert.equal(rename.setCookie, null)
+    assert.equal((await send('POST', '/cards', { cookie, body: { title: '  ' } })).status, 400)
+    const grant = await send('POST', '/invites', { cookie, body: { role: 'coordinator' } })
+    assert.equal(grant.data.expiresAt, deadline)
+    assert.ok(Number(grant.setCookie.match(/Max-Age=(\d+)/)[1]) > 31_530_000)
+    const transfer = await send('POST', '/recovery', { cookie, body: {} })
+    assert.equal(transfer.data.expiresAt, deadline)
+    const moved = await send('POST', '/recover', { body: { token: transfer.data.token } })
+    assert.equal(moved.status, 200)
+    assert.ok(Number(moved.setCookie.match(/Max-Age=(\d+)/)[1]) > 31_530_000)
+    assert.equal((await send('GET', '/state', { cookie: moved.cookie })).setCookie, null)
+    const join = role => send('POST', '/join', { token: grant.data.token, body: { name: 'Lead', role } })
+    assert.equal((await join('member')).status, 409)
+    const record = db.prepare('SELECT expires,pending FROM workspaces')
+    assert.deepEqual({ ...record.get() }, { expires: deadline, pending: 1 })
+    const start = Date.now()
+    assert.equal((await join('coordinator')).status, 201)
+    const claimed = record.get()
+    assert.equal(claimed.pending, 0)
+    assert.ok(claimed.expires >= start + retentionDay && claimed.expires <= Date.now() + retentionDay)
+    assert.equal((await send('GET', '/state', { cookie: moved.cookie })).data.members.length, 1)
+    assert.equal((await send('GET', '/state', { cookie })).status, 401)
+  } finally { db.close() }
+})
+
+test('last active slot is claimed atomically, preserving refused invitations and cards', async t => {
+  const { send, workspace, invite, dbPath } = await setup(t)
+  const db = new DatabaseSync(dbPath)
+  try {
+    const cards = await workspace()
+    const invitations = [await invite(await workspace()), await invite(await workspace())]
+    const redeem = grant => send('POST', '/join', { token: grant.token, body: { name: 'Lead' } })
+    db.exec(`WITH RECURSIVE slots(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM slots WHERE i<255)
+      INSERT INTO workspaces(id,name,owner,expires) SELECT i, 'Active', i, 4000000000000 FROM slots`)
+    const attempts = await Promise.all(invitations.map(redeem))
+    assert.deepEqual(attempts.map(r => r.status).sort(), [201, 503])
+    const retry = attempts.findIndex(r => r.status === 503)
+    assert.match(attempts[retry].data.error, /Active/)
+    const create = () => send('POST', '/cards', { cookie: cards, body: { title: 'Write report' } })
+    assert.equal((await create()).status, 503)
+    assert.deepEqual((await send('GET', '/state', { cookie: cards })).data.cards, [])
+    const count = db.prepare('SELECT count(*) AS n FROM workspaces WHERE pending=0')
+    assert.equal(count.get().n, 256)
+    db.exec("UPDATE workspaces SET expires=0 WHERE id IN ('1','2')")
+    assert.equal((await redeem(invitations[retry])).status, 201)
+    const created = await create()
+    assert.equal(created.status, 201)
+    assert.match(created.setCookie, /Max-Age=31536000/)
+    assert.equal(count.get().n, 256)
+    assert.equal(db.prepare('SELECT count(*) AS n FROM workspaces WHERE pending=1').get().n, 0)
+  } finally { db.close() }
+})
+
+test('an upgrade separates invite-only workspaces from existing cards and members', async t => {
+  const { send, workspace, invite, enroll, dbPath, reopen } = await setup(t)
+  const pending = await workspace()
+  await invite(pending)
+  const active = await workspace()
+  await enroll(active, 'Lead')
+  const board = await workspace()
+  await send('POST', '/cards', { cookie: board, body: { title: 'Plan' } })
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('ALTER TABLE workspaces DROP COLUMN pending')
+    const deadline = Date.now() + 60_000
+    db.prepare('UPDATE workspaces SET expires=? WHERE id IN (SELECT workspace FROM invites)').run(deadline)
+    reopen()
+    assert.deepEqual(db.prepare('SELECT pending FROM workspaces ORDER BY rowid').all().map(row => row.pending), [1, 0, 0])
+    assert.equal((await send('GET', '/state', { cookie: pending })).data.invites[0].expiresAt, deadline)
+    assert.equal((await send('GET', '/state', { cookie: active })).data.members[0].name, 'Lead')
+    assert.equal((await send('GET', '/state', { cookie: board })).data.cards[0].title, 'Plan')
+  } finally { db.close() }
+})
+
+test('a pairing client can withdraw its own pending request only', async t => {
+  const { send, workspace, pairing, request, approve } = await setup(t)
+  const cookie = await workspace()
+  const { code } = await pairing(cookie)
+  const first = await request(code, 'First')
+  const second = await request(code, 'Second')
+  const withdraw = (who, target) => send('DELETE', '/requests/' + target.row.id, { token: who.token })
+  assert.equal((await withdraw(first, second)).status, 401)
+  assert.equal((await withdraw(first, first)).status, 200)
+  assert.equal((await approve(cookie, first.row, 'coordinator')).status, 404)
+  assert.equal((await approve(cookie, second.row, 'coordinator')).status, 200)
+  assert.equal((await withdraw(second, second)).status, 403)
+  assert.equal((await send('GET', '/state', { token: second.token })).data.role, 'coordinator')
+  assert.equal((await send('POST', '/requests', { token: first.token, body: { code, name: 'Replay' } })).status, 401)
+})
+
+test('pairing across devices requires owner verification and grants no early access or history', async t => {
+  const { send, workspace, pairing, request, approve, dbPath, reopen, invite } = await setup(t)
+  const cookie = await workspace()
+  const start = Date.now()
+  const pairingInfo = await pairing(cookie)
+  const { code, expiresAt } = pairingInfo
+  assert.deepEqual(pairingInfo, { code, clientHash, expiresAt })
+  assert.ok(expiresAt <= start + 3600000 && expiresAt > start + 3590000)
+  const lead = await request(code, 'Lead')
+  const build = await request(code, 'Build')
+  assert.notEqual(lead.row.verification, build.row.verification)
+  assert.ok(lead.row.expiresAt >= start + 600000 && lead.row.expiresAt <= Date.now() + 600000)
+  const token = lead.token
+  const old = await invite(cookie, 'coordinator')
+  reopen()
+  const state = async auth => (await send('GET', '/state', auth)).data
+  assert.deepEqual(await pairing(cookie), pairingInfo)
+  const owner = await state({ cookie })
+  assert.deepEqual(owner.requests, [lead.row, build.row])
+  assert.deepEqual(owner.members, [])
+  assert.deepEqual(await state({ token, cookie }), lead.pending)
+  assert.deepEqual(await state({ token: build.token }), build.pending)
+  for (const path of ['/pairing', '/messages', '/cards', '/recovery', '/invites', '/requests/' + lead.row.id]) {
+    assert.equal((await send('POST', path, { cookie, token, body: {} })).status, 401)
+  }
+  assert.equal((await send('GET', '/messages', { token })).status, 401)
+  assert.equal((await send('GET', '/state', { token: code })).status, 401)
+  assert.equal((await send('GET', '/state', { token: lead.row.verification })).status, 401)
+  assert.equal((await approve(cookie, { ...lead.row, verification: build.row.verification }, 'coordinator')).status, 409)
+  assert.equal((await approve(cookie, lead.row, 'member')).status, 409)
+  const db = new DatabaseSync(dbPath)
+  try {
+    assert.equal(db.prepare('SELECT pending FROM workspaces').get().pending, 1)
+    const digest = createHash('sha256').update(token).digest('hex')
+    const stored = () => JSON.stringify(db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all()
+      .map(({ name }) => db.prepare('SELECT * FROM ' + name).all()))
+    assert.ok(stored().includes(digest))
+    for (const secret of [token, build.token]) {
+      assert.ok(!stored().includes(secret))
+      assert.ok(!JSON.stringify(owner).includes(secret))
+    }
+    const race = await Promise.all([approve(cookie, lead.row, 'coordinator'), approve(cookie, lead.row, 'coordinator')])
+    assert.deepEqual(race.map(r => r.status).sort(), [200, 404])
+    const accepted = race.find(r => r.status === 200)
+    assert.deepEqual(accepted.data, { ok: true })
+    assert.equal(accepted.cookie, cookie)
+    assert.match(accepted.setCookie, /Max-Age=31536000/)
+    assert.equal(db.prepare('SELECT pending FROM workspaces').get().pending, 0)
+    assert.equal(db.prepare('SELECT digest FROM members').get().digest, digest)
+    assert.ok(!stored().includes(token))
+  } finally { db.close() }
+  assert.equal((await send('POST', '/join', { token: old.token, body: { name: 'Late' } })).status, 401)
+  assert.deepEqual((await state({ cookie })).invites, [])
+  const coordinator = await state({ token })
+  assert.equal(coordinator.id, lead.row.id)
+  assert.equal(coordinator.role, 'coordinator')
+  assert.ok(!('requests' in coordinator))
+  assert.deepEqual((await send('POST', '/pairing', { token, body: {} })).data, pairingInfo)
+  const sendMessage = body => send('POST', '/messages', { token, body: { to: 'all', body } })
+  assert.equal((await sendMessage('Before approval')).status, 201)
+  assert.equal((await approve(cookie, build.row, 'coordinator')).status, 409)
+  assert.equal((await approve(cookie, build.row, 'member')).status, 200)
+  const later = (await sendMessage('After approval')).data
+  const member = await state({ token: build.token })
+  assert.equal(member.id, build.row.id)
+  assert.equal(member.role, 'member')
+  assert.ok(!('requests' in member))
+  assert.equal((await send('POST', '/pairing', { token: build.token, body: {} })).status, 403)
+  assert.deepEqual((await send('GET', '/messages', { token: build.token })).data.messages, [later])
+  assert.deepEqual((await state({ cookie })).requests, [])
+})
+
+test('request credentials cannot alias existing grants, swap cohorts or replay after denial or removal', async t => {
+  const { send, workspace, pairing, request, approve, enroll, invite, reopen } = await setup(t)
+  const cookie = await workspace()
+  const other = await workspace()
+  const leader = await enroll(cookie, 'Chair', 'coordinator')
+  const reader = await enroll(other, 'Reader')
+  const { code } = await pairing(cookie)
+  const elsewhere = (await pairing(other)).code
+  const grant = await invite(other)
+  const backup = (await send('POST', '/recovery', { cookie: other, body: {} })).data
+  const join = (token, name = 'Guest', pairingCode = code) => send('POST', '/requests', { token, body: { code: pairingCode, name } })
+  const { token, row, pending } = await request(code, 'Guest')
+  const invalid = await join(fresh(), 'Guest', 'XXXX-0000')
+  assert.equal(invalid.status, 401)
+  for (const key of [other.split('=')[1], backup.token, leader.token, reader.token, grant.token, token,
+    undefined, 'A'.repeat(42) + 'B']) {
+    assert.deepEqual(await join(key), invalid)
+  }
+  assert.deepEqual(await join(token, 'Guest', elsewhere), invalid)
+  assert.deepEqual((await send('GET', '/state', { token })).data, pending)
+  assert.deepEqual((await send('GET', '/state', { cookie: other })).data.requests, [])
+  assert.equal((await approve(other, row, 'member')).status, 404)
+  const path = '/requests/' + row.id
+  assert.equal((await send('DELETE', path, { cookie: other })).status, 404)
+  const body = { verification: row.verification, role: 'member' }
+  for (const method of ['POST', 'DELETE']) {
+    assert.equal((await send(method, path, { token: leader.token, cookie, body })).status, 403)
+    assert.equal((await send(method, path, { cookie, body, headers: { origin: null } })).status, 403)
+  }
+  assert.deepEqual((await send('DELETE', path, { cookie })).data, { ok: true })
+  reopen()
+  assert.equal((await send('GET', '/state', { token })).status, 401)
+  assert.equal((await approve(cookie, row, 'member')).status, 404)
+  assert.deepEqual(await join(token), invalid)
+  const next = await request(code, 'Guest')
+  assert.equal((await approve(cookie, next.row, 'member')).status, 200)
+  assert.deepEqual(await join(next.token, 'Guest', elsewhere), invalid)
+  assert.equal((await send('DELETE', '/members/' + next.row.id, { cookie })).status, 200)
+  assert.equal((await send('GET', '/state', { token: next.token })).status, 401)
+  assert.deepEqual(await join(next.token), invalid)
+  assert.equal((await send('POST', '/join', { token: grant.token, body: { name: 'Legacy' } })).status, 201)
+})
+
+test('approval rechecks name, role and capacity, and failure leaves the request pending', async t => {
+  const { send, workspace, pairing, request, approve, enroll, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const { code } = await pairing(cookie)
+  for (const body of [{ name: 'Lead', role: 'coordinator' }, { name: 'L\u0435ad' }, { name: 'A\u200bB' }, { name: '' }]) {
+    assert.equal((await send('POST', '/requests', { token: fresh(), body: { code, ...body } })).status, 400)
+  }
+  const raw = fresh()
+  assert.equal((await send('POST', '/requests', { token: raw, body: { code, name: raw } })).status, 401)
+  const candidate = await request(code, 'Ｌｅａｄ')
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec(`WITH RECURSIVE slots(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM slots WHERE i<256)
+      INSERT INTO workspaces(id,name,owner,expires) SELECT i, 'Active', i, 4000000000000 FROM slots`)
+    const full = await approve(cookie, candidate.row, 'coordinator')
+    assert.equal(full.status, 503)
+    assert.equal(full.setCookie, null)
+    assert.deepEqual((await send('GET', '/state', { token: candidate.token })).data, candidate.pending)
+    db.exec("UPDATE workspaces SET expires=0 WHERE id='1'")
+    const prior = await enroll(cookie, 'lead', 'coordinator')
+    assert.equal((await approve(cookie, candidate.row, 'coordinator')).status, 409)
+    const nameConflict = await approve(cookie, candidate.row, 'member')
+    assert.equal(nameConflict.status, 409)
+    assert.match(nameConflict.data.error, /name/)
+    assert.equal((await send('DELETE', '/members/' + prior.id, { cookie })).status, 200)
+    assert.equal((await approve(cookie, candidate.row, 'member')).status, 409)
+    assert.equal((await approve(cookie, candidate.row, 'owner')).status, 400)
+    assert.equal((await approve(cookie, candidate.row, 'coordinator')).status, 200)
+    assert.equal((await send('GET', '/state', { cookie })).data.members[0].name, 'Lead')
+    const late = await request(code, 'Late')
+    db.exec(`WITH RECURSIVE slots(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM slots WHERE i<127)
+      INSERT INTO members(id,workspace,name,role,lastSeen,digest)
+      SELECT i, (SELECT workspace FROM pairing), 'Guest ' || i, 'member', 1, i FROM slots`)
+    const blocked = await approve(cookie, late.row, 'member')
+    assert.equal(blocked.status, 409)
+    assert.match(blocked.data.error, /Member limit/)
+  } finally { db.close() }
+})
+
+test('pairing expiry, owner transfer and cleanup work on upgraded workspaces', async t => {
+  const { send, workspace, pairing, request, approve, reopen, dbPath } = await setup(t)
+  const cookie = await workspace()
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('DROP TABLE requests; DROP TABLE recent_keys; DROP TABLE pairing')
+    reopen()
+    const deadline = Date.now() + 60000
+    db.prepare('UPDATE workspaces SET expires=?').run(deadline)
+    const first = await pairing(cookie)
+    assert.equal(first.expiresAt, deadline)
+    db.exec('UPDATE pairing SET expiresAt=0')
+    const join = () => send('POST', '/requests', { token: fresh(), body: { name: 'Late', code: first.code } })
+    assert.equal((await join()).status, 401)
+    const { code } = await pairing(cookie)
+    assert.notEqual(code, first.code)
+    const one = await request(code, 'One')
+    assert.equal(one.row.expiresAt, deadline)
+    db.exec('UPDATE requests SET expiresAt=0')
+    assert.equal((await approve(cookie, one.row, 'coordinator')).status, 404)
+    assert.equal((await send('GET', '/state', { token: one.token })).status, 401)
+    assert.deepEqual((await send('GET', '/state', { cookie })).data.requests, [])
+    const two = await request(code, 'Two')
+    const backup = await send('POST', '/recovery', { cookie, body: {} })
+    const moved = await send('POST', '/recover', { body: { token: backup.data.token } })
+    assert.deepEqual(moved.data.requests, [two.row])
+    assert.deepEqual({ ...db.prepare('SELECT expires,pending FROM workspaces').get() }, { expires: deadline, pending: 1 })
+    assert.equal((await approve(cookie, two.row, 'coordinator')).status, 401)
+    assert.equal((await approve(moved.cookie, two.row, 'coordinator')).status, 200)
+    const three = await request(code, 'Three')
+    db.exec('UPDATE workspaces SET expires=0')
+    assert.equal((await send('GET', '/state', { token: three.token })).status, 401)
+    assert.equal((await send('POST', '/requests', { token: fresh(), body: { name: 'Late', code } })).status, 401)
+    assert.equal((await approve(moved.cookie, three.row, 'member')).status, 401)
+    await workspace()
+    for (const table of ['pairing', 'requests', 'recent_keys']) {
+      assert.equal(db.prepare('SELECT count(*) AS n FROM ' + table).get().n, 0)
+    }
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  } finally { db.close() }
+})
+
+test('pairing limits apply independently by peer and cohort and preserve the dashboard', async t => {
+  const { send, workspace, pairing } = await setup(t, { trustProxy: true })
+  const cookie = await workspace()
+  const { code } = await pairing(cookie)
+  const elsewhere = (await pairing(await workspace())).code
+  const join = (ip, target) => send('POST', '/requests', {
+    token: fresh(), headers: { 'x-forwarded-for': ip }, body: { name: 'Guest', code: target }
+  })
+  for (let i = 0; i < 32; i++) assert.equal((await join('192.0.2.1', code)).status, 201)
+  assert.equal((await join('::ffff:192.0.2.1', elsewhere)).status, 429)
+  assert.equal((await join('192.0.2.2', code)).status, 429)
+  assert.equal((await join('192.0.2.2', elsewhere)).status, 201)
+  const { requests } = (await send('GET', '/state', { cookie })).data
+  assert.equal(requests.length, 32)
+  assert.equal((await send('DELETE', '/requests/' + requests[0].id, { cookie })).status, 200)
+  assert.equal((await join('192.0.2.2', code)).status, 201)
+})
+
+const retentionDay = 24 * 60 * 60 * 1000
+
+async function retentionSetup(t) {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const api = await setup(t)
+  const cookie = await api.workspace()
+  return { ...api, cookie, advance(ms) { now += ms } }
+}
+
+test('retention renews a board for 30 days from each successful owner or member activity across restarts', async t => {
+  const { send, cookie, enroll, advance, reopen } = await retentionSetup(t)
+  const { id, token } = await enroll(cookie, 'Writer')
+  const card = await send('POST', '/cards', { cookie, body: { title: 'Work', assignee: id } })
+  assert.equal(card.status, 201)
+  const lifetime = 30 * retentionDay
+  // Even a poll inside the check-in throttle counts as activity.
+  advance(1)
+  assert.equal((await send('GET', '/messages', { token })).status, 200)
+  for (const [method, path, auth, status] of [
+    ['GET', '/state', { cookie }, 200],
+    ['GET', '/state', { token }, 200],
+    ['POST', '/messages', { token, body: { to: 'all', body: 'Started' } }, 201],
+    ['PATCH', '/cards/' + card.data.id, { token, body: { revision: 1, status: 'working' } }, 200],
+    ['GET', '/messages', { token }, 200]
+  ]) {
+    reopen()
+    advance(lifetime - 1)
+    assert.equal((await send(method, path, auth)).status, status, method + ' ' + path)
+  }
+  reopen()
+  advance(lifetime)
+  assert.equal((await send('GET', '/state', { cookie })).status, 401)
+  assert.equal((await send('GET', '/messages', { token })).status, 401)
+})
+
+test('retention ignores rejected requests and removes expired board data on allocation', async t => {
+  const { send, cookie, workspace, enroll, advance, dbPath, invite, pairing, request } = await retentionSetup(t)
+  const { token } = await enroll(cookie, 'Reader')
+  const card = await send('POST', '/cards', { cookie, body: { title: 'Work' } })
+  assert.equal(card.status, 201)
+  assert.equal((await send('POST', '/messages', { token, body: { to: 'all', body: 'Hi' } })).status, 201)
+  await invite(cookie)
+  await request((await pairing(cookie)).code, 'Waiting')
+  const db = new DatabaseSync(dbPath)
+  try {
+    const { id } = db.prepare('SELECT id FROM workspaces').get()
+    advance(30 * retentionDay - 1)
+    assert.equal((await send('GET', '/state', { token: fresh(), cookie })).status, 401)
+    assert.equal((await send('GET', '/messages', { cookie })).status, 403)
+    assert.equal((await send('GET', '/messages?after=bad', { token })).status, 400)
+    assert.equal((await send('PATCH', '/cards/' + card.data.id, { cookie, body: { revision: 0 } })).status, 409)
+    advance(1)
+    assert.equal((await send('GET', '/state', { token })).status, 401)
+    assert.equal((await send('GET', '/state', { cookie })).status, 401)
+    await workspace()
+    assert.equal(db.prepare('SELECT 1 FROM workspaces WHERE id=?').get(id), undefined)
+    for (const table of ['admissions', 'members', 'cards', 'messages', 'invites', 'pairing', 'requests', 'recent_keys']) {
+      assert.equal(db.prepare('SELECT 1 FROM ' + table + ' WHERE workspace=?').get(id), undefined, table)
+    }
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), [])
+  } finally { db.close() }
+})
+
+test('retention gives a claimed board without cards one day from claim despite reads', async t => {
+  const { cookie, enroll, send, advance, reopen } = await retentionSetup(t)
+  advance(20 * 60 * 1000)
+  const { token } = await enroll(cookie, 'Reader')
+  advance(retentionDay - 1)
+  assert.equal((await send('GET', '/state', { cookie })).status, 200)
+  assert.equal((await send('GET', '/messages', { token })).status, 200)
+  reopen()
+  advance(1)
+  assert.equal((await send('GET', '/state', { token })).status, 401)
+  assert.equal((await send('GET', '/state', { cookie })).status, 401)
+})
+
+test('retention starts the one-day deadline only when the last card is deleted', async t => {
+  const { cookie, send, advance, reopen } = await retentionSetup(t)
+  const add = title => send('POST', '/cards', { cookie, body: { title } })
+  const remove = card => send('DELETE', '/cards/' + card.id + '?revision=' + card.revision, { cookie })
+  const first = await add('One')
+  const last = await add('Two')
+  assert.equal(first.status, 201)
+  assert.equal(last.status, 201)
+  assert.equal((await remove(first.data)).status, 200)
+  advance(2 * retentionDay)
+  assert.equal((await remove(last.data)).status, 200)
+  reopen()
+  advance(retentionDay - 1)
+  assert.deepEqual((await send('GET', '/state', { cookie })).data.cards, [])
+  advance(1)
+  assert.equal((await send('GET', '/state', { cookie })).status, 401)
+})
+
+test('retention keeps the original one-hour deadline for an unclaimed browser', async t => {
+  const { cookie, send, advance, reopen, pairing } = await retentionSetup(t)
+  advance(60 * 60 * 1000 - 1)
+  assert.equal((await send('GET', '/state', { cookie })).status, 200)
+  assert.equal((await pairing(cookie)).expiresAt, Date.now() + 1)
+  reopen()
+  advance(1)
+  assert.equal((await send('GET', '/state', { cookie })).status, 401)
+})
+
+test('a returning member persists renewal before replying while the owner is away', async t => {
+  const { cookie, enroll, dbPath, send, advance } = await retentionSetup(t)
+  const { token } = await enroll(cookie, 'Writer')
+  const created = await send('POST', '/cards', { cookie, body: { title: 'Work' } })
+  assert.match(created.setCookie, /Max-Age=31536000/)
+  advance(29 * retentionDay)
+  assert.equal((await send('GET', '/messages', { token })).status, 200)
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    assert.equal(db.prepare('SELECT expires FROM workspaces').get().expires, Date.now() + 30 * retentionDay)
+  } finally { db.close() }
+  advance(2 * retentionDay)
+  assert.equal((await send('GET', '/state', { cookie })).status, 200)
+})
+
+test('related IPv6 networks share an allocation ceiling that releases on expiry', async t => {
+  const { send, dbPath, reopen } = await setup(t, { trustProxy: true })
+  const open = ip => send('POST', '/workspace', { body: {}, headers: { 'x-forwarded-for': ip } })
+  const owner = await open('2001:db8:a::1')
+  assert.equal(owner.status, 201)
+  assert.equal((await send('POST', '/cards', {cookie: owner.cookie, body: {title:'Work'}})).status, 201)
+  for (let n = 1; n < 16; n++) {
+    assert.equal((await open('2001:db8:a:' + n + '::1')).status, 201)
+  }
+  reopen()
+  assert.equal((await open('2001:0db8:000a:ffff::1')).status, 429)
+  assert.equal((await open('2001:db8:b::1')).status, 201)
+  assert.equal((await open('192.0.2.1')).status, 201)
+  const db = new DatabaseSync(dbPath)
+  try {
+    db.exec('UPDATE workspaces SET expires=0 WHERE rowid=(SELECT min(rowid) FROM workspaces WHERE pending=1)')
+  } finally { db.close() }
+  assert.equal((await open('2001:db8:a:ffff::1')).status, 201)
+  assert.equal((await open('2001:db8:a:fffe::1')).status, 429)
+  assert.equal((await send('GET', '/state', { cookie: owner.cookie })).status, 200)
+})
