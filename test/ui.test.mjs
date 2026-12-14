@@ -104,7 +104,7 @@ async function launchBrowser(t) {
   ]
   const child = spawn(chrome, args, { stdio: ['ignore', 'ignore', 'pipe'] })
   let exited = false
-  child.once('exit', () => { exited = true })
+  const exitPromise = once(child, 'exit').then(() => { exited = true }, () => { exited = true })
   const wsUrl = await new Promise((resolve, reject) => {
     let stderr = ''
     const timer = setTimeout(() => reject(new Error('Timed out waiting for Chrome DevTools endpoint:\n' + stderr)), 30000)
@@ -160,16 +160,24 @@ async function launchBrowser(t) {
     }
     set.add(onEvent)
   })
+  const wait = (promise, ms) => new Promise(resolve => {
+    const timer = setTimeout(() => resolve(false), ms)
+    promise.then(() => { clearTimeout(timer); resolve(true) }, () => { clearTimeout(timer); resolve(false) })
+  })
   t.after(async () => {
+    if (!exited && ws.readyState === WebSocket.OPEN) {
+      await wait(send('Browser.close'), 2000)
+    }
     try { ws.close() } catch {}
+    if (!exited) await wait(exitPromise, 3000)
     if (!exited) {
       child.kill('SIGTERM')
-      await Promise.race([
-        once(child, 'exit'),
-        new Promise(resolve => setTimeout(() => { if (!exited) child.kill('SIGKILL'); resolve() }, 3000)),
-      ])
+      if (!await wait(exitPromise, 3000) && !exited) {
+        child.kill('SIGKILL')
+        await wait(exitPromise, 1000)
+      }
     }
-    await rm(profile, { recursive: true, force: true })
+    await rm(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
   })
 
   return {
