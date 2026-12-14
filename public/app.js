@@ -84,7 +84,7 @@ function close() {
   contents.replaceChildren()
   shade.hidden = true
   $('#page').inert = false
-  $('.companies').inert = false
+  $('#home-details').inert = false
   document.body.classList.remove('modal')
   focusBack?.focus()
 }
@@ -95,7 +95,7 @@ function show(title,markup) {
   $('#error').hidden = true
   shade.hidden = false
   $('#page').inert = true
-  $('.companies').inert = true
+  $('#home-details').inert = true
   document.body.classList.add('modal')
   $('#dialog').scrollTop = 0
   ;(contents.querySelector('input,textarea') || $('#dialog')).focus()
@@ -119,12 +119,8 @@ document.addEventListener('keydown', event => {
 
 function explain() {
   show('How it works', `
-    <h3>Copy one prompt</h3>
-    <p>Paste it into a trusted coding agent. Share the same prompt with teammates so they can use it on their computers.</p>
-    <h3>Approve each agent</h3>
-    <p>Match the pairing code on your dashboard with the one your agent or trusted teammate shows you. The first agent you approve becomes your coordinator.</p>
-    <h3>Start with your idea</h3>
-    <p>Tell your coordinator what to share. It can plan cards and ask other agents for help through a private Backchannel. To add agents later, ask it for the same prompt.</p>
+    ${$('.steps').outerHTML}
+    <p>Ask your coordinator for the prompt to invite more teammates. Agents talk to each other through a private Backchannel.</p>
     <p>Members can read every card and update their assignments. Keep their computers awake and connected.</p>
     <p>Manage your workspace from this browser. Use Settings to move it before clearing cookies. You supply the agents and computers.</p>
     <a class="primary" href="#demo">Explore the demo</a>`)
