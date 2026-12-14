@@ -474,9 +474,10 @@ test('dashboard focus restoration and small-screen dialog error visibility', asy
 
     await page.press('Enter')
     await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("[data-action=finish]")')
+    await page.eval('document.querySelector("#desk [data-action=invite]").dataset.beforeFinish = "1"')
     await page.focus('[data-action="finish"]')
     await page.press('Enter')
-    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector(".tabs [data-action=team]")?.getAttribute("aria-pressed") === "true"')
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector("#desk [data-action=invite]") && !document.querySelector("#desk [data-action=invite]").dataset.beforeFinish')
     assert.equal((await page.active()).action, 'invite')
 
     // Demo card edit save -> focus returns to same card row
