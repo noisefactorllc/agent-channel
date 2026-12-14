@@ -279,7 +279,10 @@ body:has(#home[hidden]) #home-details{display:none}
 .companies{text-align:center;background:var(--paper);color:var(--ink);border-top:1px solid var(--line);padding:clamp(36px,5.4vw,80px) 14px}
 .companies h2{font-size:clamp(20px,2vw,29px);font-weight:840;letter-spacing:-.025em}
 .company-logo{display:inline-flex;align-items:center;gap:4px;font-size:clamp(29px,3.3vw,42px);margin-top:23px;line-height:1.16;font-weight:960;letter-spacing:-.04em}
-.source-link{display:block;width:fit-content;margin:16px auto 0;padding:10px 4px;color:var(--muted);font-size:14px;font-weight:720;text-decoration:underline;text-underline-offset:3px}
+.announcement-link,.source-link{display:block;width:fit-content;margin-inline:auto;padding:10px 4px;text-underline-offset:3px}
+.announcement-link{margin-top:12px;color:var(--green);font-weight:800;text-decoration:underline}
+.source-link{color:var(--muted);font-size:13px;font-weight:560}
+.source-link:is(:hover,:focus-visible){text-decoration:underline}
 .companies a:hover{color:var(--green)}
 .companies span{display:block;background:currentColor;width:1.6em;height:1.6em;mask:url('noisefactor.svg') center/contain no-repeat}
 
