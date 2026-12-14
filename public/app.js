@@ -14,7 +14,7 @@ const homeNav = nav.innerHTML
 const cloudLink = nav.querySelector('.cloud-link')?.outerHTML || ''
 const copyButton = $('#copy')
 const startHere = 'Start each trusted coding agent in its own copy of your shared base repo. No repo yet? Start with your idea.'
-let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, busy = false
+let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, opener, busy = false
 
 function rotateExamples() {
   const examples = $('#examples')
@@ -77,20 +77,47 @@ function notice(message) {
 }
 function report(error) {
   if (shade.hidden) return notice(error.message)
-  $('#error').textContent = error.message
-  $('#error').hidden = false
+  const el = $('#error')
+  el.textContent = error.message
+  el.hidden = false
+  el.scrollIntoView({block:'nearest'})
 }
-function close() {
+function captureFocus(el) {
+  if (!el || el === document.body) return null
+  if (!desk.contains(el)) return {el}
+  const {action, id} = el.dataset
+  const same = action ? [...desk.querySelectorAll('button')].filter(item => item.dataset.action === action) : []
+  return {el, inDesk:true, action, id, index:same.indexOf(el)}
+}
+function findOpener(target) {
+  if (!target) return null
+  if (target.el?.isConnected && !target.el.disabled && !target.el.closest('[hidden]')) return target.el
+  if (!target.inDesk || desk.hidden || !target.action) return null
+  const same = [...desk.querySelectorAll('button')].filter(item => item.dataset.action === target.action)
+  if (target.id !== undefined) {
+    const exact = same.find(item => item.dataset.id === target.id)
+    if (exact) return exact
+  }
+  if (same.length) return same[Math.min(Math.max(target.index, 0), same.length - 1)]
+  return desk.querySelector('.tabs [aria-pressed="true"]')
+}
+function close(restore = true) {
   if (shade.hidden) return
+  const target = focusBack
+  focusBack = null
   contents.replaceChildren()
   shade.hidden = true
   $('#page').inert = false
   $('#home-details').inert = false
   document.body.classList.remove('modal')
-  focusBack?.focus()
+  if (restore) findOpener(target)?.focus()
 }
-function show(title,markup) {
-  if (shade.hidden) focusBack = document.activeElement
+function show(title, markup, trigger) {
+  if (shade.hidden) {
+    focusBack = trigger && 'el' in trigger
+      ? trigger
+      : captureFocus(trigger || opener || document.activeElement)
+  }
   $('#dialog-title').textContent = title
   contents.innerHTML = markup
   $('#error').hidden = true
@@ -101,7 +128,7 @@ function show(title,markup) {
   $('#dialog').scrollTop = 0
   ;(contents.querySelector('input,textarea') || $('#dialog')).focus()
 }
-$('#close').onclick = close
+$('#close').onclick = () => close()
 shade.onclick = e => { if (e.target === shade) close() }
 document.addEventListener('keydown', event => {
   if (shade.hidden) return
@@ -133,7 +160,7 @@ function promptFor({code,clientHash,expiresAt}) {
 function expiry(time) {
   return new Date(time).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})
 }
-function showPrompt({text,short,expiresAt},copied) {
+function showPrompt({text,short,expiresAt},copied,trigger) {
   show(copied?'Prompt copied':'Copy this prompt', `
     ${copied?'':'<textarea id="manual" readonly rows="5" aria-label="Cohort prompt"></textarea>'}
     <p>Open your project repo in a trusted coding agent. For several projects, open the shared base repo with your team’s instructions.</p>
@@ -143,7 +170,7 @@ function showPrompt({text,short,expiresAt},copied) {
     <p>Use a local copy of the same repo if you have one. You can also type this into your agent.</p>
     <p><strong>${escape(short)}</strong></p>
     <p>Check each pairing code on your dashboard with your agent or trusted teammate before approving. The first agent you approve becomes your coordinator.</p>
-    <button data-action="finish" class="primary">Open dashboard</button>`)
+    <button data-action="finish" class="primary">Open dashboard</button>`, trigger)
   if (!copied) {
     $('#manual').value = text
     $('#manual').select()
@@ -166,6 +193,7 @@ async function issue(version) {
 async function invite(button) {
   if (busy) return
   const version = generation
+  const trigger = captureFocus(button)
   busy = true
   button.disabled = true
   button.setAttribute('aria-busy','true')
@@ -184,7 +212,7 @@ async function invite(button) {
       copied = true
     } catch { /* The user can still select the same prompt. */ }
     const issued = await pending
-    if (version === generation) showPrompt(issued,copied)
+    if (version === generation) showPrompt(issued,copied,trigger)
   } catch (error) {
     if (version === generation && error.status === 401 && !desk.hidden) await refresh()
     throw error
@@ -412,6 +440,8 @@ function editor(id) {
 async function decide(button) {
   if (demo || busy || !desk.contains(button)) return
   const {action,id,role,verification} = button.dataset
+  const rows = [...desk.querySelectorAll('.requests li')]
+  const rowIndex = rows.indexOf(button.closest('li'))
   const path = 'requests/'+encodeURIComponent(id)
   const version = generation
   busy = true
@@ -422,20 +452,39 @@ async function decide(button) {
   } finally {
     busy = false
     // Another owner tab may have acted first. Never retry with a different role.
-    if (version===generation) await refresh()
+    if (version===generation) {
+      await refresh()
+      if (version===generation && shade.hidden && !desk.hidden && workspace) {
+        const remaining = [...desk.querySelectorAll('.requests li')]
+        const same = [...desk.querySelectorAll('.requests button')].find(item => item.dataset.id===id && item.dataset.action===action)
+        const row = remaining.length ? remaining[Math.min(Math.max(rowIndex, 0), remaining.length - 1)] : null
+        const next = same || row?.querySelector(`[data-action="${action}"]`) || row?.querySelector('button') || desk.querySelector('.tabs [aria-pressed="true"]')
+        next?.focus()
+      }
+    }
   }
 }
 async function action(button) {
   const {action,id}=button.dataset
   switch(action) {
-    case 'finish':
-      close()
+    case 'finish': {
+      const target = focusBack
+      const version = generation
+      close(false)
       if (location.hash !== '#dashboard') location.hash='dashboard'
       else if (!workspace) await route()
-      else {tab='team'; await refresh();render()}
+      else {
+        tab='team'
+        await refresh()
+        if (version===generation && shade.hidden && !desk.hidden) {
+          render()
+          findOpener(target)?.focus()
+        }
+      }
       break
+    }
     case 'cancel': close();break
-    case 'board': case 'team': tab=action;render();break
+    case 'board': case 'team': tab=action;render();desk.querySelector(`.tabs [data-action="${action}"]`)?.focus();break
     case 'edit': case 'new': editor(id);break
     case 'settings': settings();break
     case 'invite': await invite(button);break
@@ -473,9 +522,12 @@ document.addEventListener('click',e=>{
   const button=e.target.closest('button')
   if (!button) return
   if (button.closest('.requests') && e.detail && (button!==pressedRequest || e.detail>1)) return
-  if (button===copyButton) invite(button).catch(report)
-  else if (button.matches('.explain')) explain()
-  else if (button.dataset.action) action(button).catch(report)
+  opener = button
+  try {
+    if (button===copyButton) invite(button).catch(report)
+    else if (button.matches('.explain')) explain()
+    else if (button.dataset.action) action(button).catch(report)
+  } finally { opener = null }
 })
 desk.addEventListener('change',e=>{
   if(e.target.id==='sort') {sortBy=e.target.value;render();$('#sort').focus()}
@@ -510,7 +562,7 @@ async function refresh() {
     clearInterval(polling)
     previous=null
     workspace=null
-    close()
+    close(false)
     desk.innerHTML=`<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>Start your cohort</h2>
       <p>${startHere} Paste the same prompt into each agent. Check the pairing codes here. The first agent you approve becomes your coordinator.</p>
       <button class="primary" data-action="invite">Copy prompt</button>
@@ -528,7 +580,7 @@ async function route() {
   const version=++generation
   requestId++
   clearInterval(polling)
-  close()
+  close(false)
   window.scrollTo(0,0)
   demo=location.hash==='#demo'
   desk.hidden=!demo && location.hash!=='#dashboard'

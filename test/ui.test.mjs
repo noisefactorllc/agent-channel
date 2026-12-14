@@ -1,0 +1,673 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { once } from 'node:events'
+import { existsSync, readdirSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createServer as createNetServer } from 'node:net'
+import { homedir, tmpdir } from 'node:os'
+import { delimiter, join } from 'node:path'
+import { makeServer } from '../server.mjs'
+
+function findChrome() {
+  for (const candidate of [process.env.CHROME, process.env.CHROME_PATH].filter(Boolean)) {
+    if (existsSync(candidate)) return candidate
+  }
+  const names = process.platform === 'win32'
+    ? ['chrome.exe', 'chromium.exe']
+    : ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']
+  for (const dir of (process.env.PATH || '').split(delimiter)) {
+    if (!dir) continue
+    for (const name of names) {
+      const full = join(dir, name)
+      if (existsSync(full)) return full
+    }
+  }
+  const fixed = process.platform === 'darwin'
+    ? [
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        '/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+      ]
+    : process.platform === 'win32'
+      ? [
+          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+          'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+        ]
+      : [
+          '/usr/bin/google-chrome',
+          '/usr/bin/google-chrome-stable',
+          '/usr/bin/chromium',
+          '/usr/bin/chromium-browser',
+        ]
+  for (const candidate of fixed) {
+    if (existsSync(candidate)) return candidate
+  }
+  const cacheRoot = process.platform === 'darwin'
+    ? join(homedir(), 'Library', 'Caches', 'ms-playwright')
+    : join(homedir(), '.cache', 'ms-playwright')
+  if (existsSync(cacheRoot)) {
+    for (const entry of readdirSync(cacheRoot).filter(n => n.startsWith('chromium-')).sort().reverse()) {
+      const candidates = process.platform === 'darwin'
+        ? [
+            join(cacheRoot, entry, 'chrome-mac-arm64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
+            join(cacheRoot, entry, 'chrome-mac', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
+          ]
+        : [join(cacheRoot, entry, 'chrome-linux', 'chrome')]
+      for (const candidate of candidates) {
+        if (existsSync(candidate)) return candidate
+      }
+    }
+  }
+  throw new Error('Chrome/Chromium binary not found; set CHROME to a Chromium executable path')
+}
+
+async function startApp(t, basePath = '/elves') {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const probe = createNetServer()
+    probe.listen(0, '127.0.0.1')
+    await once(probe, 'listening')
+    const { port } = probe.address()
+    await new Promise(resolve => probe.close(resolve))
+    const origin = 'http://127.0.0.1:' + port
+    const server = makeServer({ origin, basePath, dbPath: ':memory:', version: 'test' })
+    try {
+      server.listen(port, '127.0.0.1')
+      await once(server, 'listening')
+      t.after(() => new Promise(resolve => server.close(resolve)))
+      return { origin, basePath, root: origin + basePath }
+    } catch (error) {
+      if (error.code !== 'EADDRINUSE' || attempt === 4) throw error
+    }
+  }
+}
+
+async function launchBrowser(t) {
+  const chrome = findChrome()
+  const profile = await mkdtemp(join(tmpdir(), 'agent-channel-ui-'))
+  const args = [
+    '--headless=new',
+    '--disable-gpu',
+    '--disable-extensions',
+    '--disable-background-networking',
+    '--disable-sync',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--mute-audio',
+    '--remote-debugging-port=0',
+    '--remote-debugging-address=127.0.0.1',
+    '--window-size=1280,800',
+    '--user-data-dir=' + profile,
+    ...(process.platform === 'linux' ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
+    'about:blank',
+  ]
+  const child = spawn(chrome, args, { stdio: ['ignore', 'ignore', 'pipe'] })
+  let exited = false
+  child.once('exit', () => { exited = true })
+  const wsUrl = await new Promise((resolve, reject) => {
+    let stderr = ''
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for Chrome DevTools endpoint:\n' + stderr)), 30000)
+    child.stderr.on('data', chunk => {
+      stderr += chunk.toString()
+      const match = stderr.match(/DevTools listening on (ws:\/\/127\.0\.0\.1:\d+\/devtools\/browser\/\S+)/)
+      if (match) {
+        clearTimeout(timer)
+        resolve(match[1])
+      }
+    })
+    child.once('error', err => { clearTimeout(timer); reject(err) })
+    child.once('exit', code => { clearTimeout(timer); reject(new Error(`Chrome exited (${code}) before DevTools ready:\n${stderr}`)) })
+  })
+  const ws = new WebSocket(wsUrl)
+  await new Promise((resolve, reject) => {
+    ws.addEventListener('open', resolve, { once: true })
+    ws.addEventListener('error', err => reject(err.error || new Error('CDP WebSocket error')), { once: true })
+  })
+  let nextId = 0
+  const pending = new Map()
+  const listeners = new Map()
+  ws.addEventListener('message', event => {
+    const msg = JSON.parse(event.data)
+    if (msg.id && pending.has(msg.id)) {
+      const { resolve, reject } = pending.get(msg.id)
+      pending.delete(msg.id)
+      if (msg.error) reject(new Error(`${msg.error.code}: ${msg.error.message}`))
+      else resolve(msg.result)
+    } else if (msg.method && msg.sessionId) {
+      const set = listeners.get(msg.sessionId + ':' + msg.method)
+      if (set) for (const fn of [...set]) fn(msg.params)
+    }
+  })
+  ws.addEventListener('close', () => {
+    for (const { reject } of pending.values()) reject(new Error('CDP WebSocket closed'))
+    pending.clear()
+  })
+  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+    const id = ++nextId
+    pending.set(id, { resolve, reject })
+    ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }))
+  })
+  const waitEvent = (sessionId, method, timeout = 15000) => new Promise((resolve, reject) => {
+    const key = sessionId + ':' + method
+    const set = listeners.get(key) || new Set()
+    listeners.set(key, set)
+    const timer = setTimeout(() => { set.delete(onEvent); reject(new Error('Timed out waiting for ' + method)) }, timeout)
+    function onEvent(params) {
+      clearTimeout(timer)
+      set.delete(onEvent)
+      resolve(params)
+    }
+    set.add(onEvent)
+  })
+  t.after(async () => {
+    try { ws.close() } catch {}
+    if (!exited) {
+      child.kill('SIGTERM')
+      await Promise.race([
+        once(child, 'exit'),
+        new Promise(resolve => setTimeout(() => { if (!exited) child.kill('SIGKILL'); resolve() }, 3000)),
+      ])
+    }
+    await rm(profile, { recursive: true, force: true })
+  })
+
+  return {
+    async newPage(subtest) {
+      const { browserContextId } = await send('Target.createBrowserContext')
+      const { targetId } = await send('Target.createTarget', { url: 'about:blank', browserContextId })
+      const { sessionId } = await send('Target.attachToTarget', { targetId, flatten: true })
+      await send('Page.enable', {}, sessionId)
+      await send('Runtime.enable', {}, sessionId)
+      subtest.after(async () => {
+        try { await send('Target.closeTarget', { targetId }) } catch {}
+        try { await send('Target.disposeBrowserContext', { browserContextId }) } catch {}
+      })
+      const page = {
+        cdp: (method, params = {}) => send(method, params, sessionId),
+        async eval(expression) {
+          const res = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId)
+          if (res.exceptionDetails) {
+            throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text)
+          }
+          return res.result.value
+        },
+        async goto(url) {
+          const current = await page.eval('location.href.split("#")[0]')
+          const targetBase = url.split('#')[0]
+          const loaded = current !== targetBase ? waitEvent(sessionId, 'Page.loadEventFired') : null
+          await send('Page.navigate', { url }, sessionId)
+          if (loaded) await loaded
+          await page.waitFor('document.readyState === "complete"')
+        },
+        async waitFor(predicate, timeout = 10000) {
+          const deadline = Date.now() + timeout
+          while (Date.now() < deadline) {
+            try {
+              const value = await page.eval(`Boolean(${predicate})`)
+              if (value) return
+            } catch (error) {
+              if (!/Execution context was destroyed|Cannot find context/i.test(error.message)) throw error
+            }
+            await new Promise(resolve => setTimeout(resolve, 25))
+          }
+          throw new Error('Timed out waiting for: ' + predicate)
+        },
+        async focus(selector) {
+          const ok = await page.eval(`(() => {
+            const el = document.querySelector(${JSON.stringify(selector)})
+            if (!el) return false
+            el.focus()
+            return document.activeElement === el
+          })()`)
+          assert.equal(ok, true, 'Could not focus ' + selector)
+        },
+        async press(key) {
+          const defs = {
+            Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
+            Space: { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, text: ' ' },
+            Escape: { key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 },
+          }
+          const def = defs[key]
+          assert.ok(def, 'Unknown key ' + key)
+          await send('Input.dispatchKeyEvent', { type: 'keyDown', ...def }, sessionId)
+          await send('Input.dispatchKeyEvent', { type: 'keyUp', key: def.key, code: def.code, windowsVirtualKeyCode: def.windowsVirtualKeyCode }, sessionId)
+        },
+        async active() {
+          return page.eval(`(() => {
+            const el = document.activeElement
+            if (!el) return null
+            return {
+              tag: el.tagName,
+              id: el.id || '',
+              action: el.dataset?.action || '',
+              dataId: el.dataset?.id || '',
+              pressed: el.getAttribute('aria-pressed'),
+              connected: el.isConnected,
+              inDesk: Boolean(document.querySelector('#desk')?.contains(el)),
+            }
+          })()`)
+        },
+      }
+      return page
+    },
+  }
+}
+
+async function createLiveWorkspace(page, root) {
+  await page.goto(root)
+  await page.waitFor('document.querySelector("#copy")')
+  await page.focus('#copy')
+  await page.press('Enter')
+  await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("[data-action=finish]")')
+  const code = await page.eval(`(() => {
+    const text = document.querySelector('#contents strong')?.textContent || ''
+    const m = text.match(/join ([A-Z0-9]{4}-[A-Z0-9]{4})/)
+    return m ? m[1] : null
+  })()`)
+  assert.ok(code, 'Expected pairing code in prompt dialog')
+  await page.focus('[data-action="finish"]')
+  await page.press('Enter')
+  await page.waitFor('location.hash === "#dashboard" && document.querySelector("#desk [data-action=settings]")')
+  return code
+}
+
+async function submitJoinRequest(root, code, name) {
+  const bearer = randomBytes(32).toString('base64url')
+  const res = await fetch(root + '/api/requests', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, code }),
+  })
+  assert.equal(res.status, 201)
+  return res.json()
+}
+
+test('dashboard focus restoration and small-screen dialog error visibility', async t => {
+  const browser = await launchBrowser(t)
+
+  await t.test('Board and Cohort tab switches return focus to the activated tab button', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+
+    await page.goto(root + '#demo')
+    await page.waitFor('document.querySelectorAll("#desk .board [data-action=edit]").length === 6')
+
+    await page.focus('.tabs [data-action="team"]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector(".tabs [data-action=team]")?.getAttribute("aria-pressed") === "true"')
+    let active = await page.active()
+    assert.equal(active.tag, 'BUTTON')
+    assert.equal(active.action, 'team')
+    assert.equal(active.pressed, 'true')
+
+    await page.focus('.tabs [data-action="board"]')
+    await page.press('Space')
+    await page.waitFor('document.querySelector(".tabs [data-action=board]")?.getAttribute("aria-pressed") === "true"')
+    active = await page.active()
+    assert.equal(active.tag, 'BUTTON')
+    assert.equal(active.action, 'board')
+    assert.equal(active.pressed, 'true')
+
+    await createLiveWorkspace(page, root)
+
+    await page.focus('.tabs [data-action="team"]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector(".tabs [data-action=team]")?.getAttribute("aria-pressed") === "true"')
+    active = await page.active()
+    assert.equal(active.tag, 'BUTTON')
+    assert.equal(active.action, 'team')
+    assert.equal(active.pressed, 'true')
+
+    await page.focus('.tabs [data-action="board"]')
+    await page.press('Space')
+    await page.waitFor('document.querySelector(".tabs [data-action=board]")?.getAttribute("aria-pressed") === "true"')
+    active = await page.active()
+    assert.equal(active.tag, 'BUTTON')
+    assert.equal(active.action, 'board')
+    assert.equal(active.pressed, 'true')
+  })
+
+  await t.test('dialog save and close return focus to the opening control after re-render', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    // Home Copy prompt (button temporarily disabled during fetch) -> Escape returns focus to #copy
+    await page.goto(root)
+    await page.waitFor('document.querySelector("#copy")')
+    await page.focus('#copy')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("[data-action=finish]")')
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    assert.equal((await page.active()).id, 'copy')
+
+    await createLiveWorkspace(page, root)
+
+    // Settings close (Escape) and save (re-render via refresh)
+    await page.focus('[data-action="settings"]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=name]")')
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    assert.equal((await page.active()).action, 'settings')
+
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=name]")')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('input[name=name]').value = 'Focus test cohort'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector("#desk h1")?.textContent === "Focus test cohort"')
+    assert.equal((await page.active()).action, 'settings')
+
+    // Chained dialog: Settings -> Create transfer code -> Escape returns to Settings
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents [data-action=transfer]")')
+    await page.focus('#contents [data-action="transfer"]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#dialog-title").textContent === "Move dashboard access"')
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    assert.equal((await page.active()).action, 'settings')
+
+    // First card from .empty [data-action="new"] -> re-render removes .empty -> focuses .tools [data-action="new"]
+    await page.focus('.empty [data-action="new"]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=title]")')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('input[name=title]').value = 'Parent task'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll("#desk [data-action=edit]").length === 1')
+    assert.equal((await page.active()).action, 'new')
+
+    const parentId = await page.eval('document.querySelector("#desk [data-action=edit]").dataset.id')
+
+    // Second card from .tools [data-action="new"]
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=title]")')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('input[name=title]').value = 'Child task'
+      form.querySelector('input[name=dependsOn]').checked = true
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll("#desk [data-action=edit]").length === 2')
+    assert.equal((await page.active()).action, 'new')
+
+    const childId = await page.eval(`([...document.querySelectorAll('#desk [data-action=edit]')].find(b => b.dataset.id !== ${JSON.stringify(parentId)}).dataset.id)`)
+
+    // Edit card -> close with #close -> focus returns to same card
+    await page.focus(`[data-action="edit"][data-id="${parentId}"]`)
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=title]")')
+    await page.focus('#close')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    let active = await page.active()
+    assert.equal(active.action, 'edit')
+    assert.equal(active.dataId, parentId)
+
+    // Edit card -> save with status change (re-render + reorder) -> focus returns to same card
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents select[name=status]")')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('select[name=status]').value = 'working'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor(`document.querySelector("#shade").hidden && document.querySelector('[data-action=edit][data-id="${parentId}"] .status.working')`)
+    active = await page.active()
+    assert.equal(active.action, 'edit')
+    assert.equal(active.dataId, parentId)
+
+    // Edit card -> Remove card -> Cancel returns to card row
+    await page.focus(`[data-action="edit"][data-id="${childId}"]`)
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#remove-card")')
+    await page.focus('#remove-card')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#dialog-title").textContent === "Remove card?"')
+    await page.focus('#contents [data-action="cancel"]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    active = await page.active()
+    assert.equal(active.action, 'edit')
+    assert.equal(active.dataId, childId)
+
+    // Edit card -> Remove card -> Remove deletes card -> focus moves to remaining card row
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#remove-card")')
+    await page.focus('#remove-card')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#dialog-title").textContent === "Remove card?"')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll("#desk [data-action=edit]").length === 1')
+    active = await page.active()
+    assert.equal(active.action, 'edit')
+    assert.equal(active.dataId, parentId)
+
+    // Remove the last card -> focus moves to active Board tab button
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#remove-card")')
+    await page.focus('#remove-card')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#dialog-title").textContent === "Remove card?"')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll("#desk [data-action=edit]").length === 0')
+    active = await page.active()
+    assert.equal(active.action, 'board')
+    assert.equal(active.pressed, 'true')
+
+    // Copy prompt on Cohort tab (button is temporarily disabled during fetch) -> Escape and Open dashboard return focus to Copy prompt
+    await page.focus('.tabs [data-action="team"]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector(".tabs [data-action=team]")?.getAttribute("aria-pressed") === "true"')
+    await page.focus('[data-action="invite"]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("[data-action=finish]")')
+    await page.press('Escape')
+    await page.waitFor('document.querySelector("#shade").hidden')
+    assert.equal((await page.active()).action, 'invite')
+
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("[data-action=finish]")')
+    await page.focus('[data-action="finish"]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelector(".tabs [data-action=team]")?.getAttribute("aria-pressed") === "true"')
+    assert.equal((await page.active()).action, 'invite')
+
+    // Demo card edit save -> focus returns to same card row
+    await page.goto(root + '#demo')
+    await page.waitFor('document.querySelector("[data-action=edit][data-id=\'6\']")')
+    await page.focus('[data-action="edit"][data-id="6"]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=title]")')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('input[name=title]').value = 'Check the weekly summary updated'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden')
+    active = await page.active()
+    assert.equal(active.action, 'edit')
+    assert.equal(active.dataId, '6')
+  })
+
+  await t.test('approve and deny move focus to the next request button or active tab', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+    const code = await createLiveWorkspace(page, root)
+
+    const alpha = await submitJoinRequest(root, code, 'Alpha')
+    const beta = await submitJoinRequest(root, code, 'Beta')
+    const gamma = await submitJoinRequest(root, code, 'Gamma')
+
+    await page.goto(root + '#home')
+    await page.goto(root + '#dashboard')
+    await page.waitFor('document.querySelectorAll(".requests li").length === 3')
+
+    // Approve Alpha -> focus moves to Beta's approve button
+    await page.focus(`.requests [data-action="approve"][data-id="${alpha.id}"]`)
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll(".requests li").length === 2')
+    let active = await page.active()
+    assert.equal(active.action, 'approve')
+    assert.equal(active.dataId, beta.id)
+
+    // Approve Beta -> focus moves to Gamma's approve button
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll(".requests li").length === 1')
+    active = await page.active()
+    assert.equal(active.action, 'approve')
+    assert.equal(active.dataId, gamma.id)
+
+    // Deny Gamma (last request on Board tab) -> focus moves to active Board tab button
+    await page.focus(`.requests [data-action="deny"][data-id="${gamma.id}"]`)
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll(".requests li").length === 0')
+    active = await page.active()
+    assert.equal(active.action, 'board')
+    assert.equal(active.pressed, 'true')
+
+    // Deny flow with multiple remaining requests on Cohort tab
+    const delta = await submitJoinRequest(root, code, 'Delta')
+    const epsilon = await submitJoinRequest(root, code, 'Epsilon')
+    await page.goto(root + '#home')
+    await page.goto(root + '#dashboard')
+    await page.waitFor('document.querySelectorAll(".requests li").length === 2')
+    await page.focus('.tabs [data-action="team"]')
+    await page.press('Enter')
+    await page.waitFor('document.querySelector(".tabs [data-action=team]")?.getAttribute("aria-pressed") === "true"')
+
+    await page.focus(`.requests [data-action="deny"][data-id="${delta.id}"]`)
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll(".requests li").length === 1')
+    active = await page.active()
+    assert.equal(active.action, 'deny')
+    assert.equal(active.dataId, epsilon.id)
+
+    await page.press('Enter')
+    await page.waitFor('document.querySelectorAll(".requests li").length === 0')
+    active = await page.active()
+    assert.equal(active.action, 'team')
+    assert.equal(active.pressed, 'true')
+
+    // Remove agent dialogs on Cohort tab -> next remove button, then Cohort tab when none left
+    const memberIds = await page.eval('[...document.querySelectorAll("#desk [data-action=remove]")].map(b => b.dataset.id)')
+    assert.equal(memberIds.length, 2)
+    await page.focus(`[data-action="remove"][data-id="${memberIds[1]}"]`)
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#dialog-title").textContent === "Remove agent?"')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll("#desk [data-action=remove]").length === 1')
+    active = await page.active()
+    assert.equal(active.action, 'remove')
+    assert.equal(active.dataId, memberIds[0])
+
+    await page.press('Enter')
+    await page.waitFor('document.querySelector("#dialog-title").textContent === "Remove agent?"')
+    await page.eval('document.querySelector("#contents form").requestSubmit()')
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll("#desk [data-action=remove]").length === 0')
+    active = await page.active()
+    assert.equal(active.action, 'team')
+    assert.equal(active.pressed, 'true')
+  })
+
+  await t.test('dialog validation errors scroll into view inside #dialog at 320x568', async st => {
+    const { root } = await startApp(st)
+    const page = await browser.newPage(st)
+
+    await page.cdp('Emulation.setDeviceMetricsOverride', {
+      width: 320,
+      height: 568,
+      deviceScaleFactor: 1,
+      mobile: true,
+    })
+
+    // 1. Live dashboard: dependency error on Edit card at 320x568
+    await createLiveWorkspace(page, root)
+    await page.focus('.empty [data-action="new"]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=title]")')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('input[name=title]').value = 'Parent prerequisite'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll("#desk [data-action=edit]").length === 1')
+
+    await page.focus('.tools [data-action="new"]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=title]")')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('input[name=title]').value = 'Blocked child'
+      form.querySelector('input[name=dependsOn]').checked = true
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('document.querySelector("#shade").hidden && document.querySelectorAll("#desk [data-action=edit]").length === 2')
+
+    const childId = await page.eval(`([...document.querySelectorAll('#desk [data-action=edit]')].find(b => b.textContent.includes('Blocked child')).dataset.id)`)
+    await page.focus(`[data-action="edit"][data-id="${childId}"]`)
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents select[name=status]")')
+    await page.eval(`(() => {
+      const form = document.querySelector('#contents form')
+      form.querySelector('select[name=status]').value = 'working'
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('!document.querySelector("#error").hidden && document.querySelector("#error").textContent.includes("Finish dependencies")')
+
+    const measureError = `(() => {
+      const dialog = document.querySelector('#dialog')
+      const error = document.querySelector('#error')
+      const style = getComputedStyle(dialog)
+      const dr = dialog.getBoundingClientRect()
+      const er = error.getBoundingClientRect()
+      return {
+        text: error.textContent,
+        scrollTop: dialog.scrollTop,
+        clientHeight: dialog.clientHeight,
+        scrollHeight: dialog.scrollHeight,
+        dialogTop: dr.top + parseFloat(style.borderTopWidth),
+        dialogBottom: dr.bottom - parseFloat(style.borderBottomWidth),
+        errorTop: er.top,
+        errorBottom: er.bottom,
+        errorHeight: er.height,
+      }
+    })()`
+
+    const liveMetrics = await page.eval(measureError)
+    assert.ok(liveMetrics.scrollHeight > liveMetrics.clientHeight, `Expected #dialog to overflow vertically at 320x568: ${JSON.stringify(liveMetrics)}`)
+    assert.ok(liveMetrics.errorHeight > 0, 'Expected visible #error height')
+    assert.ok(liveMetrics.errorTop >= liveMetrics.dialogTop - 0.5, `Expected #error top (${liveMetrics.errorTop}) >= dialog visible top (${liveMetrics.dialogTop})`)
+    assert.ok(liveMetrics.errorBottom <= liveMetrics.dialogBottom + 0.5, `Expected #error bottom (${liveMetrics.errorBottom}) <= dialog visible bottom (${liveMetrics.dialogBottom})`)
+    assert.ok(liveMetrics.errorBottom <= 568, `Expected #error bottom (${liveMetrics.errorBottom}) within 568px viewport`)
+
+    // 2. Demo card editor with expanded details scrolled to top -> validation error scrolls into view
+    await page.goto(root + '#demo')
+    await page.waitFor('document.querySelector("[data-action=edit][data-id=\'6\']")')
+    await page.focus('[data-action="edit"][data-id="6"]')
+    await page.press('Enter')
+    await page.waitFor('!document.querySelector("#shade").hidden && document.querySelector("#contents input[name=title]")')
+    await page.eval(`(() => {
+      const dialog = document.querySelector('#dialog')
+      for (const d of dialog.querySelectorAll('details')) d.open = true
+      dialog.scrollTop = 0
+      const form = document.querySelector('#contents form')
+      form.querySelector('input[name=title]').value = '   '
+      form.requestSubmit()
+    })()`)
+    await page.waitFor('!document.querySelector("#error").hidden && document.querySelector("#error").textContent.includes("Enter a card title")')
+
+    const demoMetrics = await page.eval(measureError)
+    assert.ok(demoMetrics.scrollHeight > demoMetrics.clientHeight, `Expected #dialog to overflow vertically at 320x568: ${JSON.stringify(demoMetrics)}`)
+    assert.ok(demoMetrics.scrollTop > 0, `Expected #dialog to scroll down to reveal #error: ${JSON.stringify(demoMetrics)}`)
+    assert.ok(demoMetrics.errorTop >= demoMetrics.dialogTop - 0.5, `Expected #error top (${demoMetrics.errorTop}) >= dialog visible top (${demoMetrics.dialogTop})`)
+    assert.ok(demoMetrics.errorBottom <= demoMetrics.dialogBottom + 0.5, `Expected #error bottom (${demoMetrics.errorBottom}) <= dialog visible bottom (${demoMetrics.dialogBottom})`)
+    assert.ok(demoMetrics.errorBottom <= 568, `Expected #error bottom (${demoMetrics.errorBottom}) within 568px viewport`)
+  })
+})
