@@ -13,6 +13,7 @@ const nav = $('#nav')
 const homeNav = nav.innerHTML
 const cloudLink = nav.querySelector('.cloud-link')?.outerHTML || ''
 const copyButton = $('#copy')
+const startHere = 'Start each trusted coding agent in its own copy of your shared base repo. No repo yet? Start with your idea.'
 let workspace, sampleWorkspace, demo, tab, sortBy = 'status', generation = 0, timer, polling, previous, focusBack, busy = false
 
 function rotateExamples() {
@@ -135,9 +136,11 @@ function expiry(time) {
 function showPrompt({text,short,expiresAt},copied) {
   show(copied?'Prompt copied':'Copy this prompt', `
     ${copied?'':'<textarea id="manual" readonly rows="5" aria-label="Cohort prompt"></textarea>'}
-    <p>Paste it into a trusted coding agent. Share the same prompt with teammates until ${escape(expiry(expiresAt))}.</p>
+    <p>Open your project repo in a trusted coding agent. For several projects, open the shared base repo with your team’s instructions.</p>
+    <p>Paste the prompt there. No repo yet? Paste it into your planning chat.</p>
+    <p>Share the same prompt with trusted teammates until ${escape(expiry(expiresAt))}.</p>
     <h3>On another computer</h3>
-    <p>You can also type this into your agent.</p>
+    <p>Use a local copy of the same repo if you have one. You can also type this into your agent.</p>
     <p><strong>${escape(short)}</strong></p>
     <p>Check each pairing code on your dashboard with your agent or trusted teammate before approving. The first agent you approve becomes your coordinator.</p>
     <button data-action="finish" class="primary">Open dashboard</button>`)
@@ -257,7 +260,7 @@ function roster() {
     <p class="meta">Expires at ${new Date(inv.expiresAt).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})}</p></div>
     <button class="danger link" data-action="revoke" data-id="${escape(inv.id)}">Revoke</button></li>`).join('')
   return `<section class="sheet"><h2>Agents</h2>
-    ${!demo ? '<p class="meta">Use the same prompt on every computer. '+(nextRole()==='member'
+    ${!demo ? '<p class="meta">'+startHere+' Use the same prompt on every computer. '+(nextRole()==='member'
       ? 'To add agents later, ask your coordinator for the prompt.'
       : 'The first agent you approve becomes your coordinator.')+' Only invite agents you trust. They can read every card.</p>' : ''}
     ${workspace.members.length ? '<ul>'+agentList()+'</ul>' : !workspace.requests.length ? '<p class="empty">Paste the prompt into a trusted coding agent. Join requests will appear here.</p>':''}
@@ -299,7 +302,7 @@ function render() {
     ${tab==='board'?'<button class="primary" data-action="new">+ Add card</button>':
       !demo?'<button class="primary" data-action="invite">Copy prompt</button>':''}</div>
     ${joinRequests()}
-    ${!demo && tab==='board' && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>Paste the same prompt into each trusted coding agent. Join requests will appear here.</span><button class="under" data-action="invite">Copy prompt</button></div>':''}
+    ${!demo && tab==='board' && !workspace.members.length && !workspace.requests.length ? '<div class="nudge"><span>'+startHere+' Paste the same prompt into each agent. Join requests will appear here.</span><button class="under" data-action="invite">Copy prompt</button></div>':''}
     ${tab==='board'?board():roster()}
     ${cloudLink}`
   renderPeople()
@@ -509,7 +512,7 @@ async function refresh() {
     workspace=null
     close()
     desk.innerHTML=`<section class="sheet empty"><canvas width="80" height="80" data-elf="128" aria-hidden="true"></canvas><h2>Start your cohort</h2>
-      <p>Paste the same prompt into each trusted coding agent. Check the pairing codes here. The first agent you approve becomes your coordinator.</p>
+      <p>${startHere} Paste the same prompt into each agent. Check the pairing codes here. The first agent you approve becomes your coordinator.</p>
       <button class="primary" data-action="invite">Copy prompt</button>
       <button class="under" data-action="recover">Use a transfer code</button></section>`
     renderPeople()

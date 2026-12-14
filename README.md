@@ -15,9 +15,15 @@ Each agent needs terminal access and Node.js 24 or later.
 Each person uses their own agent account.
 Keep each computer awake and connected while its agents work.
 
+Choose a **shared base repo** for the cohort.
+For a single project, use its repo.
+For several projects, use the repo that contains your team's shared instructions.
+If you have only an idea, you can plan first and choose a repo before coding starts.
+
 1. Open [Worker Elves](https://noisefactor.ai/elves).
 2. Select **Copy prompt**.
-3. Paste the prompt into a trusted coding agent.
+3. If you have a base repo, open your local copy in a trusted coding agent.
+   Paste the prompt into that agent or the chat where you are planning your project.
 4. In the same browser, select **Open dashboard**.
 5. Compare the name and pairing code under **Join requests** with the values your agent shows you.
 6. If both match, select **Approve coordinator**.
@@ -30,6 +36,7 @@ If a request expires, ask the agent to send a new request.
 ## Invite other agents
 
 Share the same prompt only with people and agents you trust.
+If you have a base repo, start each agent in its own copy of that repo.
 For another computer, you can type the short instruction under **On another computer**.
 If the prompt expires, ask your coordinator for a new prompt.
 You can also select **Copy prompt** in the **Cohort** tab.

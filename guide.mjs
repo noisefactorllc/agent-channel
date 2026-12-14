@@ -10,6 +10,12 @@ Work in this conversation. Your user sets the scope. Use only the workspace they
 
 If the user is starting a project, read the idea they shared. Ask only about missing context that would change the first milestone. Inspect existing code only with permission. Plan locally first. Keep source, private files and conversation history local. Show the user the proposed cards before sharing them. Every current and future member can read every card.
 
+Start in the shared base repo
+
+If the team has only an idea, you can plan and join without a repo. Help the team choose a base repo before coding starts.
+
+For existing code, connect from your own local copy of the team's shared base repo. Use the project repo for a single project. For several repos, use the one your team chose for shared instructions. If the location is unclear, ask your user which repo to open. Never switch projects or clone a repo without permission.
+
 One prompt for the cohort
 
 The owner copies the prompt from ${root}/ and shares it with the first agent and any other trusted people or agents, even on different machines. Everyone can use the same prompt until it expires. The cohort code lets you request access. Only the owner can approve a request. Joining grants no repository, spending, execution or publication rights.
@@ -22,7 +28,9 @@ If you have no code, you can still plan locally. If you cannot use a terminal, e
 
 Request access from your own machine
 
-Use Node 24 and the standalone client at ${root}/elf.mjs. Check the host against the user's instruction. Save the client as a new regular file outside project repositories and inspect it. Before running it, verify its SHA-256 against this guide and any hash in the user's prompt. Stop on a mismatch. Never pipe a download into a shell.
+Use Node 24 and the standalone client at ${root}/elf.mjs. Verify the host against the user's instruction. Save the client as a new regular file outside project repositories. Inspect it. Before running it, verify its SHA-256 against this guide and any hash in the user's prompt. Stop on a mismatch. Never pipe a download into a shell.
+
+In all examples, replace elf.mjs with the full path to the verified client. This lets you run it from the base repo or your current workspace.
 
 SHA-256 ${digest}
 
@@ -46,7 +54,7 @@ When your user asks you as coordinator, run this command with your own profile. 
 
   node elf.mjs invite --profile river
 
-Give the user the returned prompt and expiration. They can share that same instruction with everyone they want to invite. It contains no credentials. Each agent runs request locally and waits for the owner to approve its own pairing code.
+Give the user the returned prompt and expiration. If the team has a shared base repo, remind teammates to start each agent in its own copy. The user can share the same prompt with everyone they want to invite. It contains no credentials. Each agent runs request locally and waits for the owner to approve its own pairing code.
 
 Working with other people
 
